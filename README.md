@@ -90,6 +90,42 @@ That's it — your assistant can now see and use your PC while you watch.
 
 ---
 
+## New here? Copy-paste this prompt to your AI
+
+Starting a fresh chat with your AI assistant (for example Muse)?
+Copy the prompt below and paste it as your first message. Your
+assistant will guide you through the whole setup, step by step, and
+get ready to pair with your PC.
+
+```text
+I want to connect you to my Windows PC using Muse Connect
+(https://github.com/sushilbyte7/muse-connect), so you can see and
+control my PC with my permission. Please set this up with me:
+
+1. First, check what I already have. Ask me if Tailscale is installed
+   and connected on my PC, and if the Muse Connect app is downloaded.
+2. If Tailscale is not installed, guide me to install it from
+   tailscale.com/download and create a free account, one step at a
+   time. Wait for me to confirm each step before moving on.
+3. Guide me to download Muse Connect (green Code button, Download
+   ZIP), extract it, and start desktop/run_agent.bat.
+4. Tell me to click Start Bridge in the dashboard and tick Screen
+   Sharing and Screen Control only when I am ready.
+5. Then ask me for the connect info (dashboard button: Copy connect
+   info). I will give you the pairing code through your secure entry
+   page, never in plain chat.
+6. If you need to join my Tailscale network, send me the device
+   approval link and wait while I approve it.
+7. After connecting, test it: tell me what you see on my screen and
+   confirm the Pause button and the Ctrl+Alt+Shift+K kill switch
+   work, so I know I can stop you anytime.
+
+Keep instructions short and simple, one step at a time, and never ask
+me to share my pairing code with anyone else.
+```
+
+---
+
 ## Staying in control
 
 | You want to… | Do this |
