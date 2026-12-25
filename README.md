@@ -68,9 +68,6 @@ me to share my pairing code with anyone else.
 | **An AI assistant that can connect** (for example Muse) | Muse Connect is the PC side. Your assistant is the other side — it receives your screen and sends clicks and typing back. |
 | **About 10 minutes** | First-time setup only. After that, starting is one double-click. |
 
-You do **not** need: a credit card, a paid account, coding knowledge,
-or any extra software beyond Python and Tailscale.
-
 ---
 
 ## Step 1 — Install Tailscale and make your account
