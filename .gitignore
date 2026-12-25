@@ -1,0 +1,16 @@
+# Local config contains the pairing code and optional API key - never commit it
+bridge_config.json
+**/bridge_config.json
+
+# Python
+__pycache__/
+*.py[cod]
+
+# PyInstaller build output
+dist/
+build/
+*.spec
+
+# Local runtime files
+activity-log.txt
+UniversalBridgeFiles/
