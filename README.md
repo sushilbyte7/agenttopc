@@ -21,13 +21,55 @@ will be set up in about 10 minutes.
 
 ---
 
-## What you need
+## New here? Copy-paste this prompt to your AI
 
-1. A Windows PC (Windows 10 or 11).
-2. Python 3.10 or newer — free from [python.org](https://www.python.org/downloads/).
-   During installation, tick **"Add python.exe to PATH"**.
-3. A free Tailscale account (explained in Step 1).
-4. An AI assistant that can connect to this app (for example Muse).
+Starting a fresh chat with your AI assistant (for example Muse)?
+Copy the prompt below and paste it as your first message. Your
+assistant will guide you through the whole setup, step by step, and
+get ready to pair with your PC.
+
+```text
+I want to connect you to my Windows PC using Muse Connect
+(https://github.com/sushilbyte7/muse-connect), so you can see and
+control my PC with my permission. Please set this up with me:
+
+1. First, check what I already have. Ask me if Tailscale is installed
+   and connected on my PC, and if the Muse Connect app is downloaded.
+2. If Tailscale is not installed, guide me to install it from
+   tailscale.com/download and create a free account, one step at a
+   time. Wait for me to confirm each step before moving on.
+3. Guide me to download Muse Connect (green Code button, Download
+   ZIP), extract it, and start desktop/run_agent.bat.
+4. Tell me to click Start Bridge in the dashboard and tick Screen
+   Sharing and Screen Control only when I am ready.
+5. Then ask me for the connect info (dashboard button: Copy connect
+   info). I will give you the pairing code through your secure entry
+   page, never in plain chat.
+6. If you need to join my Tailscale network, send me the device
+   approval link and wait while I approve it.
+7. After connecting, test it: tell me what you see on my screen and
+   confirm the Pause button and the Ctrl+Alt+Shift+K kill switch
+   work, so I know I can stop you anytime.
+
+Keep instructions short and simple, one step at a time, and never ask
+me to share my pairing code with anyone else.
+```
+
+---
+
+## What you need (and why)
+
+| Requirement | Why it is needed |
+|---|---|
+| **Windows 10 or 11 PC** | Muse Connect is a Windows app. It uses Windows features to see the screen, click and type. |
+| **Python 3.10 or newer** (free) | The app is written in Python, so your PC needs Python to run it. Download from [python.org](https://www.python.org/downloads/) and tick **"Add python.exe to PATH"** during installation. Nothing else to install — the app uses only built-in Python parts. |
+| **Free Tailscale account** | Tailscale creates a private, encrypted connection between your PC and your AI assistant. Without it, your PC would have to be reachable from the open internet, which is unsafe. The free plan is enough. |
+| **Internet connection** | Your AI assistant connects to your PC over the internet through Tailscale. Both sides must be online while you use it. |
+| **An AI assistant that can connect** (for example Muse) | Muse Connect is the PC side. Your assistant is the other side — it receives your screen and sends clicks and typing back. |
+| **About 10 minutes** | First-time setup only. After that, starting is one double-click. |
+
+You do **not** need: a credit card, a paid account, coding knowledge,
+or any extra software beyond Python and Tailscale.
 
 ---
 
@@ -87,42 +129,6 @@ just because the app is open.
    code and network access can control your PC while sharing is ON.
 
 That's it — your assistant can now see and use your PC while you watch.
-
----
-
-## New here? Copy-paste this prompt to your AI
-
-Starting a fresh chat with your AI assistant (for example Muse)?
-Copy the prompt below and paste it as your first message. Your
-assistant will guide you through the whole setup, step by step, and
-get ready to pair with your PC.
-
-```text
-I want to connect you to my Windows PC using Muse Connect
-(https://github.com/sushilbyte7/muse-connect), so you can see and
-control my PC with my permission. Please set this up with me:
-
-1. First, check what I already have. Ask me if Tailscale is installed
-   and connected on my PC, and if the Muse Connect app is downloaded.
-2. If Tailscale is not installed, guide me to install it from
-   tailscale.com/download and create a free account, one step at a
-   time. Wait for me to confirm each step before moving on.
-3. Guide me to download Muse Connect (green Code button, Download
-   ZIP), extract it, and start desktop/run_agent.bat.
-4. Tell me to click Start Bridge in the dashboard and tick Screen
-   Sharing and Screen Control only when I am ready.
-5. Then ask me for the connect info (dashboard button: Copy connect
-   info). I will give you the pairing code through your secure entry
-   page, never in plain chat.
-6. If you need to join my Tailscale network, send me the device
-   approval link and wait while I approve it.
-7. After connecting, test it: tell me what you see on my screen and
-   confirm the Pause button and the Ctrl+Alt+Shift+K kill switch
-   work, so I know I can stop you anytime.
-
-Keep instructions short and simple, one step at a time, and never ask
-me to share my pairing code with anyone else.
-```
 
 ---
 
