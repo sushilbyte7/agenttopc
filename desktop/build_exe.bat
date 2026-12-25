@@ -6,7 +6,7 @@ python --version || (echo Python not found. Install from python.org and tick "Ad
 echo Installing PyInstaller (free, one time)...
 python -m pip install --upgrade pyinstaller
 echo Building MuseConnect.exe ...
-python -m PyInstaller --onefile --noconsole --noupx --name MuseConnect --icon icon.ico --version-file version_info.txt bridge_agent.py
+python -m PyInstaller --onefile --noconsole --noupx --name MuseConnect --icon icon.ico --version-file version_info.txt --add-data "fonts;fonts" --add-data "icon.ico;." --add-data "icon.png;." bridge_agent.py
 echo.
 echo Done! Your EXE is in the dist folder: dist\MuseConnect.exe
 echo Copy it anywhere and double-click to run.

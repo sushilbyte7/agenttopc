@@ -1,4 +1,4 @@
-# Muse Connect — Desktop Agent for Windows (v1.0.0)
+# Muse Connect — Desktop Agent for Windows (v1.1.0)
 
 Let an AI agent see and control your own Windows PC — with your permission,
 visibly, and with an instant stop button. The agent runs a small HTTP tool
@@ -90,11 +90,14 @@ screen and a floating **"Control computer"** pill bar appears at the top:
 
 - **Black stop button** = emergency disconnect: server stops, control and
   sharing turn OFF, and the pairing code is regenerated immediately.
-- **Mic button** = push-to-talk voice (click to start listening, click
-  again to cancel). Local voice commands need no API key: "open notepad",
-  "type hello", "press enter", "press control c", "scroll down",
-  "screenshot", "show desktop", "go back", "stop". Speak English; Windows
-  speech recognition does not support Roman Urdu dictation.
+- **Pause/play button** = pause or resume screen sharing. While paused, the
+  AI cannot see the screen, but control tools keep working. Only you can
+  resume sharing on this PC.
+- **Voice control** remains available in the expanded chat panel. Local voice
+  commands need no API key: "open notepad", "type hello", "press enter",
+  "press control c", "scroll down", "screenshot", "show desktop", "go back",
+  "stop". Speak English; Windows speech recognition does not support Roman
+  Urdu dictation.
 - **Click "Control computer"** = chat panel expands (type or speak). Drag
   the bar to move it. The bar and border never steal focus.
 
@@ -245,4 +248,4 @@ actual cursor position, so the controller knows where input landed.
 
 ## Kill switch shortcut
 
-Press **Ctrl+Alt+Shift+K** anywhere in Windows (or the dashboard **KILL SWITCH** button): screen sharing and control turn OFF immediately, the bridge server stops, and the Muse Connect app **closes completely** - nothing keeps running in the background. The AI cannot trigger or block it. Start the app again manually when you want it back (if "Start with Windows" is ON, it will also start at next login).
+Press **Ctrl+Alt+K** anywhere in Windows (or the dashboard **KILL SWITCH** button): screen sharing and control turn OFF immediately, the bridge server stops, and the Muse Connect app **closes completely** - nothing keeps running in the background. The AI cannot trigger or block it. Start the app again manually when you want it back (if "Start with Windows" is ON, it will also start at next login).

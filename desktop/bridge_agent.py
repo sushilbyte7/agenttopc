@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Muse Connect - DESKTOP AGENT for Windows (v1.0.0)
+Muse Connect - DESKTOP AGENT for Windows (v1.1.0)
 
 Same protocol as the Android prototype (~/workspace/universal-bridge):
   - HTTP server on port 8765
@@ -12,7 +12,7 @@ Same protocol as the Android prototype (~/workspace/universal-bridge):
 
 Plus desktop-only tools: screen.type, screen.key.
 
-UI: dashboard window + floating pill "Control computer" bar (mic + stop)
+UI: dashboard window + floating pill "Control computer" bar (pause + stop)
     + rainbow border frame while control/sharing is active.
 
 Python 3 standard library only. No pip installs needed to run.
@@ -37,9 +37,6 @@ import subprocess
 import sys
 import threading
 import time
-import urllib.error
-import urllib.request
-import webbrowser
 import zlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -63,14 +60,29 @@ if os.name == "nt":
 
 try:
     import tkinter as tk
-    from tkinter import messagebox, scrolledtext
+    from tkinter import font as tkfont, messagebox
 except Exception:  # headless compile check
     tk = None
+    tkfont = None
+
+try:
+    from PIL import Image, ImageDraw, ImageTk
+except Exception:  # optional fallback if Pillow is absent
+    Image = None
+    ImageDraw = None
+    ImageTk = None
 
 IS_WINDOWS = os.name == "nt"
 APP_NAME = "Muse Connect"
-VERSION = "1.0.0"
+APP_ID = "".join(ch for ch in APP_NAME if ch.isalnum()) + ".DesktopAgent"
+VERSION = "1.1.0"
 DEFAULT_PORT = 8765
+
+if IS_WINDOWS:
+    try:
+        ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID(APP_ID)
+    except Exception:
+        pass
 
 # --------------------------------------------------------------------------
 # Config (stored next to the script / exe; contains pairing code + API key)
@@ -80,6 +92,64 @@ def app_dir():
     if getattr(sys, "frozen", False):  # PyInstaller exe
         return os.path.dirname(sys.executable)
     return os.path.dirname(os.path.abspath(__file__))
+
+
+def resource_path(*parts):
+    """Resolve bundled data files for both source runs and PyInstaller one-file EXEs."""
+    base = getattr(sys, "_MEIPASS", None) or os.path.dirname(os.path.abspath(__file__))
+    return os.path.join(base, *parts)
+
+
+FONT_DISPLAY = "Segoe UI"
+FONT_BODY = "Segoe UI"
+FONT_MONO = "Consolas"
+_FONTS_REGISTERED = False
+
+
+def register_bundled_fonts():
+    """Privately register bundled TTF fonts on Windows before creating Tk()."""
+    global _FONTS_REGISTERED
+    if _FONTS_REGISTERED or os.name != "nt":
+        return 0
+    _FONTS_REGISTERED = True
+    loaded = 0
+    try:
+        fonts_dir = resource_path("fonts")
+        if not os.path.isdir(fonts_dir):
+            return 0
+        gdi32 = ctypes.windll.gdi32
+        FR_PRIVATE = 0x10
+        for name in sorted(os.listdir(fonts_dir)):
+            if name.lower().endswith(".ttf"):
+                path = os.path.join(fonts_dir, name)
+                try:
+                    if gdi32.AddFontResourceExW(path, FR_PRIVATE, 0) > 0:
+                        loaded += 1
+                except Exception:
+                    pass
+    except Exception:
+        pass
+    return loaded
+
+
+def resolve_ui_fonts(root):
+    """Pick bundled fonts when available in Tk; otherwise fall back to Segoe UI."""
+    global FONT_DISPLAY, FONT_BODY
+    if tkfont is None:
+        return
+    try:
+        families = set(tkfont.families(root))
+        FONT_DISPLAY = "Space Grotesk" if "Space Grotesk" in families else "Segoe UI"
+        FONT_BODY = "Inter" if "Inter" in families else "Segoe UI"
+        for name in ("TkDefaultFont", "TkTextFont", "TkMenuFont",
+                     "TkHeadingFont", "TkCaptionFont", "TkTooltipFont"):
+            try:
+                tkfont.nametofont(name).configure(family=FONT_BODY)
+            except Exception:
+                pass
+    except Exception:
+        FONT_DISPLAY = "Segoe UI"
+        FONT_BODY = "Segoe UI"
 
 
 def _config_path():
@@ -105,16 +175,16 @@ DEFAULT_CONFIG = {
         "device": True,
         "screen_control": False,   # default OFF, like Android
         "screen_sharing": False,   # default OFF, like Android
-        "power": True,             # device.shutdown (pairing code still required)
+        "power": False,            # device.shutdown (default OFF; pairing code required)
         "shell": False,            # shell.exec: DANGEROUS, default OFF (v1.0)
     },
     # v0.3.1: start with Windows + bridge auto-on, so the PC can be reached
     # (and shut down) remotely even after a reboot / when nobody is at it.
     # Dashboard checkbox turns this off (removes the Run-key entry).
     "autostart_bridge": True,
-    "gemini_api_key": "",
-    "gemini_model": "gemini-2.0-flash",
 }
+
+_LEGACY_REMOVED_CONFIG_KEYS = ("gemini_api_key", "gemini_model")
 
 
 def load_config():
@@ -132,6 +202,8 @@ def load_config():
         with open(CONFIG_PATH, "r", encoding="utf-8") as f:
             saved = json.load(f)
         for k, v in saved.items():
+            if k in _LEGACY_REMOVED_CONFIG_KEYS:
+                continue
             if k == "permissions" and isinstance(v, dict):
                 cfg["permissions"].update(v)
             else:
@@ -148,8 +220,9 @@ def save_config(cfg):
         folder = os.path.dirname(CONFIG_PATH)
         if folder:
             os.makedirs(folder, exist_ok=True)
+        clean = {k: v for k, v in cfg.items() if k not in _LEGACY_REMOVED_CONFIG_KEYS}
         with open(CONFIG_PATH, "w", encoding="utf-8") as f:
-            json.dump(cfg, f, indent=2)
+            json.dump(clean, f, indent=2)
     except Exception:
         pass
 
@@ -216,7 +289,6 @@ class State:
         # v1.0 auth rate limit: ip -> [failure timestamps], ip -> blocked-until
         self.auth_failures = {}
         self.auth_blocked_until = {}
-        self.voice_status = None      # cached voice_status() dict
 
     def log(self, msg):
         line = time.strftime("%H:%M:%S") + "  " + msg
@@ -792,7 +864,7 @@ def _approved_folder():
     welcome = os.path.join(folder, "welcome.txt")
     if not os.path.exists(welcome):
         with open(welcome, "w", encoding="utf-8") as f:
-            f.write("Muse Connect approved folder.\n"
+            f.write(f"{APP_NAME} approved folder.\n"
                     "Only files in this folder can be listed/read by the AI.\n")
     return folder
 
@@ -939,7 +1011,7 @@ def _call_tool_impl(name, args):
         _require_windows()
         delay = max(0, min(3600, int(args.get("delaySeconds", 30))))
         subprocess.run(["shutdown.exe", "/s", "/t", str(delay),
-                        "/c", "Muse Connect: remote shutdown requested"],
+                        "/c", f"{APP_NAME}: remote shutdown requested"],
                        check=True, capture_output=True, text=True)
         STATE.log("Remote shutdown scheduled in %ds (cancellable)." % delay)
         return {"scheduled": True, "delaySeconds": delay,
@@ -1392,13 +1464,13 @@ def emergency_disconnect(source="dashboard"):
 
 
 
-KILLSWITCH_HOTKEY = "Ctrl+Alt+Shift+K"
+KILLSWITCH_HOTKEY = "Ctrl+Alt+K"
 
 
 def killswitch(source="hotkey"):
     """Kill switch: screen sharing/control OFF, server stopped, and the app
     process exits completely - nothing keeps running in the background.
-    Triggered by the global hotkey Ctrl+Alt+Shift+K or the dashboard button.
+    Triggered by the global hotkey Ctrl+Alt+K or the dashboard button.
     Deliberately NOT exposed as an AI tool."""
     try:
         STATE.sharing_paused = True
@@ -1414,16 +1486,16 @@ def killswitch(source="hotkey"):
 
 
 def _killswitch_hotkey_thread():
-    """Global hotkey Ctrl+Alt+Shift+K via RegisterHotKey (Windows only).
+    """Global hotkey Ctrl+Alt+K via RegisterHotKey (Windows only).
     Works even when the dashboard is minimized or another app has focus."""
     if not IS_WINDOWS:
         return
     try:
-        MOD_ALT, MOD_CONTROL, MOD_SHIFT, MOD_NOREPEAT = 0x0001, 0x0002, 0x0004, 0x4000
+        MOD_ALT, MOD_CONTROL, MOD_NOREPEAT = 0x0001, 0x0002, 0x4000
         VK_K = 0x4B
         WM_HOTKEY = 0x0312
         if not user32.RegisterHotKey(None, 1,
-                                     MOD_CONTROL | MOD_ALT | MOD_SHIFT | MOD_NOREPEAT,
+                                     MOD_CONTROL | MOD_ALT | MOD_NOREPEAT,
                                      VK_K):
             STATE.log("Kill switch hotkey could not be registered "
                       "(another app may already use %s)." % KILLSWITCH_HOTKEY)
@@ -1446,338 +1518,10 @@ def _killswitch_hotkey_thread():
         STATE.log("Kill switch hotkey failed: %s" % exc)
 
 
-# --------------------------------------------------------------------------
-# Chat in the control bar (honest implementation)
-# --------------------------------------------------------------------------
-# The bar CANNOT embed Muse. Two honest options:
-#  (a) Paste a FREE Gemini API key (aistudio.google.com) in the dashboard:
-#      the bar chats with Gemini and Gemini can call the bridge tools.
-#  (b) No key: the panel says so plainly and offers "Open Muse"
-#      (opens muse.ai in the browser) - Muse then controls this PC
-#      through the bridge/MCP wrapper like it controls the phone.
-
-GEMINI_TOOLS = [
-    {"name": "device_info", "description": "PC hostname, Windows version, RAM, screen size.",
-     "parameters": {"type": "OBJECT", "properties": {}}},
-    {"name": "screen_size", "description": "Screen width/height pixels.",
-     "parameters": {"type": "OBJECT", "properties": {}}},
-    {"name": "screen_screenshot", "description": "Take a screenshot and SEE the screen. Call this before clicking.",
-     "parameters": {"type": "OBJECT", "properties": {}}},
-    {"name": "screen_tap", "description": "Mouse click at normalized x,y (0.0-1.0).",
-     "parameters": {"type": "OBJECT", "properties": {
-         "x": {"type": "NUMBER"}, "y": {"type": "NUMBER"}},
-         "required": ["x", "y"]}},
-    {"name": "screen_cursor_move", "description": "Move mouse to normalized x,y.",
-     "parameters": {"type": "OBJECT", "properties": {
-         "x": {"type": "NUMBER"}, "y": {"type": "NUMBER"}},
-         "required": ["x", "y"]}},
-    {"name": "screen_swipe", "description": "Mouse drag from x1,y1 to x2,y2 (normalized).",
-     "parameters": {"type": "OBJECT", "properties": {
-         "x1": {"type": "NUMBER"}, "y1": {"type": "NUMBER"},
-         "x2": {"type": "NUMBER"}, "y2": {"type": "NUMBER"}},
-         "required": ["x1", "y1", "x2", "y2"]}},
-    {"name": "screen_type", "description": "Type text with keyboard.",
-     "parameters": {"type": "OBJECT", "properties": {
-         "text": {"type": "STRING"}}, "required": ["text"]}},
-    {"name": "screen_click", "description": "Atomic move+settle+click at normalized x,y. Prefer over screen_tap.",
-     "parameters": {"type": "OBJECT", "properties": {
-         "x": {"type": "NUMBER"}, "y": {"type": "NUMBER"}},
-         "required": ["x", "y"]}},
-    {"name": "screen_type_fast", "description": "Paste text instantly via clipboard (exact, long text). Prefer over screen_type.",
-     "parameters": {"type": "OBJECT", "properties": {
-         "text": {"type": "STRING"}}, "required": ["text"]}},
-    {"name": "screen_key", "description": "Press key/combo e.g. enter, esc, ctrl+c, alt+tab, win+d.",
-     "parameters": {"type": "OBJECT", "properties": {
-         "key": {"type": "STRING"}}, "required": ["key"]}},
-    {"name": "apps_list", "description": "List installed apps (Start Menu).",
-     "parameters": {"type": "OBJECT", "properties": {}}},
-    {"name": "apps_open", "description": "Open an app by name.",
-     "parameters": {"type": "OBJECT", "properties": {
-         "name": {"type": "STRING"}}, "required": ["name"]}},
-    {"name": "files_list", "description": "List approved-folder files.",
-     "parameters": {"type": "OBJECT", "properties": {}}},
-    {"name": "files_read", "description": "Read a file from approved folder.",
-     "parameters": {"type": "OBJECT", "properties": {
-         "name": {"type": "STRING"}}, "required": ["name"]}},
-]
-
-
-def gemini_chat(user_text, history, on_status):
-    """history: list of Gemini 'contents'. Returns reply text. May call tools."""
-    key = STATE.cfg.get("gemini_api_key", "").strip()
-    if not key:
-        raise RuntimeError("No Gemini API key saved.")
-    model = STATE.cfg.get("gemini_model", "gemini-2.0-flash")
-    url = ("https://generativelanguage.googleapis.com/v1beta/models/%s"
-           ":generateContent?key=%s" % (model, key))
-    history.append({"role": "user", "parts": [{"text": user_text}]})
-    system = ("You are the assistant inside Muse Connect on the user's "
-              "Windows PC. You can see the screen (screen_screenshot) and "
-              "control mouse/keyboard with tools. Coordinates are normalized "
-              "0.0-1.0. Always screenshot before clicking. Never do banking, "
-              "password, purchase, send-message or delete actions unless the "
-              "user explicitly asked in this chat. Reply in the user's "
-              "language. Be brief.")
-    for _round in range(8):
-        body = {
-            "systemInstruction": {"parts": [{"text": system}]},
-            "contents": history,
-            "tools": [{"functionDeclarations": GEMINI_TOOLS}],
-        }
-        req = urllib.request.Request(
-            url, data=json.dumps(body).encode(),
-            headers={"Content-Type": "application/json"}, method="POST")
-        try:
-            with urllib.request.urlopen(req, timeout=60) as resp:
-                data = json.load(resp)
-        except urllib.error.HTTPError as e:
-            raise RuntimeError("Gemini API error %s: %s"
-                               % (e.code, e.read().decode(errors="replace")[:300]))
-        try:
-            parts = data["candidates"][0]["content"]["parts"]
-        except Exception:
-            raise RuntimeError("Unexpected Gemini reply: %s" % json.dumps(data)[:300])
-        history.append({"role": "model", "parts": parts})
-        calls = [p["functionCall"] for p in parts if "functionCall" in p]
-        if not calls:
-            return "".join(p.get("text", "") for p in parts).strip() or "(no reply)"
-        response_parts = []
-        for call in calls:
-            bridge_name = call["name"].replace("_", ".", 1)
-            args = call.get("args") or {}
-            on_status("Tool: %s" % bridge_name)
-            STATE.log("Bar chat tool call: %s %s" % (bridge_name, json.dumps(args)[:160]))
-            try:
-                result = call_tool(bridge_name, args)
-                if bridge_name == "screen.screenshot":
-                    # give the model the image as inline data
-                    response_parts.append({"functionResponse": {
-                        "name": call["name"],
-                        "response": {"width": result["width"],
-                                     "height": result["height"]}}})
-                    history.append({"role": "user", "parts": [
-                        {"functionResponse": response_parts[-1]["functionResponse"]},
-                        {"inlineData": {"mimeType": "image/" + result["format"],
-                                        "data": result["base64"]}}]})
-                    response_parts.pop()
-                    continue
-                response_parts.append({"functionResponse": {
-                    "name": call["name"], "response": {"result": result}}})
-            except Exception as e:
-                response_parts.append({"functionResponse": {
-                    "name": call["name"], "response": {"error": str(e)}}})
-        if response_parts:
-            history.append({"role": "user", "parts": response_parts})
-    return "Stopped after too many tool steps. Take a screenshot and try again."
-
-
-def voice_status(refresh=False):
-    """Check Windows speech recognition availability. Cached in STATE.
-    Returns dict: {available: bool, recognizers: [cultures], message: str}"""
-    if STATE.voice_status is not None and not refresh:
-        return STATE.voice_status
-    if not IS_WINDOWS:
-        result = {"available": False, "recognizers": [],
-                  "message": "Voice needs Windows."}
-        STATE.voice_status = result
-        return result
-    ps = (
-        "try { Add-Type -AssemblyName System.Speech -ErrorAction Stop } "
-        "catch { Write-Output 'ERR:no-speech-assembly'; exit }; "
-        "$recs = [System.Speech.Recognition.SpeechRecognitionEngine]::InstalledRecognizers(); "
-        "if (-not $recs -or $recs.Count -eq 0) { Write-Output 'ERR:no-recognizer'; exit }; "
-        "$cultures = ($recs | ForEach-Object { $_.Culture.Name }) -join ','; "
-        "try { $r = New-Object System.Speech.Recognition.SpeechRecognitionEngine($recs[0]); "
-        "$r.SetInputToDefaultAudioDevice(); $r.Dispose() } "
-        "catch { Write-Output ('ERR:no-mic|' + $cultures); exit }; "
-        "Write-Output ('OK|' + $cultures)"
-    )
-    try:
-        out = subprocess.run(["powershell", "-NoProfile", "-Command", ps],
-                             capture_output=True, text=True, timeout=30)
-        line = (out.stdout or "").strip().splitlines()
-        line = line[-1].strip() if line else ""
-    except Exception as e:
-        line = "ERR:check-failed"
-        STATE.log("Voice check failed: %s" % e)
-    if line.startswith("OK|"):
-        cultures = [c for c in line[3:].split(",") if c]
-        result = {"available": True, "recognizers": cultures,
-                  "message": "Voice ready (%s). Press the mic and speak."
-                             % ", ".join(cultures)}
-    elif line.startswith("ERR:no-recognizer"):
-        result = {"available": False, "recognizers": [],
-                  "message": "Speech recognition pack not found. Fix: Windows "
-                             "Settings > Time & Language > Speech > install "
-                             "English recognition, then restart the agent."}
-    elif line.startswith("ERR:no-mic"):
-        cultures = [c for c in line.split("|", 1)[-1].split(",") if c]
-        result = {"available": False, "recognizers": cultures,
-                  "message": "Microphone not found. Fix: connect a mic, allow desktop "
-                             "apps in Windows Settings > Privacy > Microphone, "
-                             "then press Test voice."}
-    else:
-        result = {"available": False, "recognizers": [],
-                  "message": "Voice check failed (%s). PowerShell/System.Speech may "
-                             "be unavailable; type instead or check Windows "
-                             "speech settings." % line}
-    STATE.voice_status = result
-    STATE.log("Voice status: %s" % result["message"])
-    return result
-
-
-class VoiceCancelled(Exception):
-    pass
-
-
-def dictate_once(timeout_s=12, proc_holder=None):
-    """Windows built-in speech recognition (System.Speech) one-shot dictation.
-    Picks an English recognizer when available. Cancellable: if proc_holder
-    (dict) is given, the PowerShell process is stored in proc_holder['proc']
-    so the UI can terminate it (push-to-talk toggle off).
-    Returns text or raises RuntimeError with fix steps / VoiceCancelled."""
-    if not IS_WINDOWS:
-        raise RuntimeError("Voice input needs Windows.")
-    status = voice_status()
-    if not status["available"]:
-        raise RuntimeError(status["message"])
-    ps = (
-        "Add-Type -AssemblyName System.Speech; "
-        "$recs = [System.Speech.Recognition.SpeechRecognitionEngine]::InstalledRecognizers(); "
-        "$pick = $recs | Where-Object { $_.Culture.Name -like 'en-*' } | Select-Object -First 1; "
-        "if (-not $pick) { $pick = $recs[0] }; "
-        "$r = New-Object System.Speech.Recognition.SpeechRecognitionEngine($pick); "
-        "try { $r.SetInputToDefaultAudioDevice() } "
-        "catch { Write-Output 'ERR:no-mic'; exit }; "
-        "$r.LoadGrammar((New-Object System.Speech.Recognition.DictationGrammar)); "
-        "$r.InitialSilenceTimeout = [TimeSpan]::FromSeconds(%d); "
-        "$r.BabbleTimeout = [TimeSpan]::FromSeconds(%d); "
-        "$r.EndSilenceTimeout = [TimeSpan]::FromSeconds(1.2); "
-        "$res = $r.Recognize([TimeSpan]::FromSeconds(%d)); "
-        "if ($res -and $res.Text) { Write-Output ('OK:' + $res.Text) } "
-        "else { Write-Output 'ERR:no-speech' }"
-        % (timeout_s, timeout_s, timeout_s + 3)
-    )
-    try:
-        proc = subprocess.Popen(
-            ["powershell", "-NoProfile", "-Command", ps],
-            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-    except Exception as e:
-        raise RuntimeError("Speech recognition could not start: %s" % e)
-    if proc_holder is not None:
-        proc_holder["proc"] = proc
-    try:
-        out, _err = proc.communicate(timeout=timeout_s + 20)
-    except subprocess.TimeoutExpired:
-        proc.kill()
-        raise RuntimeError("Voice timeout - check the mic and speak again.")
-    if proc_holder is not None and proc_holder.get("cancelled"):
-        raise VoiceCancelled()
-    lines = [ln.strip() for ln in (out or "").splitlines() if ln.strip()]
-    line = lines[-1] if lines else ""
-    if line.startswith("OK:"):
-        return line[3:].strip()
-    if line == "ERR:no-mic":
-        STATE.voice_status = None
-        raise RuntimeError(voice_status()["message"])
-    raise RuntimeError(
-        "Nothing heard. Speak clear English near the mic "
-        "(for example: 'open notepad'), or type instead. "
-        "Windows speech pack: Settings > Time & Language > Speech.")
-
-
-# --- local voice commands (no API key needed, executed directly) -----------
-
-_KEY_WORDS = {
-    "enter": "enter", "return": "enter", "escape": "esc", "esc": "esc",
-    "tab": "tab", "space": "space", "backspace": "backspace",
-    "delete": "delete", "home": "home", "end": "end",
-    "up": "up", "down": "down", "left": "left", "right": "right",
-    "page up": "pageup", "page down": "pagedown",
-}
-
-
-def parse_voice_command(text):
-    """Parse a local voice command. Returns (kind, payload, description)
-    or None. kind is a bridge tool name, '__stop__' or '__screenshot__'."""
-    raw = (text or "").strip()
-    low = raw.lower().strip(" .!?")
-    if not low:
-        return None
-    if low in ("stop", "emergency stop", "disconnect", "stop control",
-               ):
-        return ("__stop__", None, "Emergency disconnect")
-    if low in ("screenshot", "take screenshot", "take a screenshot",
-               "screen shot", "capture screen"):
-        return ("__screenshot__", None, "Saving screenshot")
-    if low in ("show desktop", "go home", ):
-        return ("screen.home", {}, "Showing desktop (Win+D)")
-    if low in ("go back", "back"):
-        return ("screen.back", {}, "Back (Alt+Left)")
-    if low in ("scroll down", ):
-        return ("screen.swipe", {"x1": 0.5, "y1": 0.7, "x2": 0.5, "y2": 0.3,
-                                  "durationMs": 350}, "Scroll down")
-    if low in ("scroll up", ):
-        return ("screen.swipe", {"x1": 0.5, "y1": 0.3, "x2": 0.5, "y2": 0.7,
-                                  "durationMs": 350}, "Scroll up")
-    for verb in ("open ", "launch ", "start ", "run ", ):
-        if low.startswith(verb) and len(raw) > len(verb):
-            app = raw[len(verb):].strip(" .")
-            if app:
-                return ("apps.open", {"name": app}, "Opening %s" % app)
-    for verb in ("type ", "write ", ):
-        if low.startswith(verb) and len(raw) > len(verb):
-            txt = raw[len(verb):]
-            return ("screen.type", {"text": txt}, "Typing: %s" % txt[:60])
-    if low.startswith("press "):
-        rest = low[len("press "):].strip()
-        # combos: "control c", "alt tab", "windows d"
-        parts = rest.replace("control", "ctrl").replace("windows", "win").split()
-        if len(parts) == 2 and parts[0] in ("ctrl", "alt", "win", "shift"):
-            key = parts[0] + "+" + _KEY_WORDS.get(parts[1], parts[1])
-            return ("screen.key", {"key": key}, "Press %s" % key)
-        if rest in _KEY_WORDS:
-            return ("screen.key", {"key": _KEY_WORDS[rest]},
-                    "Press %s" % _KEY_WORDS[rest])
-        if len(rest) == 1:
-            return ("screen.key", {"key": rest}, "Press %s" % rest)
-    return None
-
-
-def run_voice_command(cmd):
-    """Execute a parsed local voice command. Returns a status message."""
-    kind, payload, desc = cmd
-    STATE.log("Voice command: %s (%s)" % (desc, kind))
-    if kind == "__stop__":
-        emergency_disconnect(source="voice command")
-        return "Emergency disconnect done. Everything is off and the pairing code was regenerated."
-    if kind == "__screenshot__":
-        if not STATE.perm("screen_control"):
-            raise PermissionError("Screen Control is OFF - turn it ON in the dashboard.")
-        ui = STATE.ui
-        if ui:
-            ui.set_border_visible(False)
-            time.sleep(0.12)
-        try:
-            data, fmt, w, h = capture_screen(1280)
-        finally:
-            if ui:
-                ui.refresh_overlays()
-        folder = _approved_folder()
-        name = "voice-screenshot-%s.%s" % (time.strftime("%Y%m%d-%H%M%S"),
-                                           "jpg" if fmt == "jpeg" else "png")
-        path = os.path.join(folder, name)
-        with open(path, "wb") as f:
-            f.write(data)
-        return "Screenshot saved: %s" % path
-    result = call_tool(kind, payload)
-    return "%s - done. %s" % (desc, json.dumps(result)[:120])
-
-
 def connect_info_text():
     """Text Muse needs to connect IN to this agent."""
     port = STATE.cfg.get("port", DEFAULT_PORT)
-    lines = ["Connect to Muse Connect (PC):",
+    lines = [f"Connect to {APP_NAME} (PC):",
              "Pairing code: %s" % STATE.cfg["pairing_code"]]
     for ip in local_ips():
         lines.append("http://%s:%d" % (ip, port))
@@ -1791,14 +1535,514 @@ def connect_info_text():
 # --------------------------------------------------------------------------
 
 PERM_LABELS = [
-    ("files", "File Access", "files.list / read / write / mkdir (approved folder only)"),
-    ("apps", "App Launch", "apps.list / apps.open"),
-    ("device", "Device Info", "device.info"),
-    ("screen_control", "Screen Control", "mouse, keyboard, screenshot (default OFF)"),
-    ("screen_sharing", "Screen Sharing", "live stream /stream + screen.frame (default OFF)"),
-    ("power", "Remote Power", "device.shutdown / shutdown_cancel (pairing code required)"),
-    ("shell", "Shell Commands (DANGEROUS)", "shell.exec runs commands on this PC - default OFF, enable only if you trust the AI client"),
+    ("files", "File access", "List, read and write in the approved folder"),
+    ("apps", "App launch", "List and open apps"),
+    ("device", "Device info", "Read basic PC details"),
+    ("screen_control", "Screen control", "Mouse, keyboard, screenshots"),
+    ("screen_sharing", "Screen sharing", "Live screen stream"),
+    ("power", "Remote power", "Shut down or cancel; needs pairing code"),
+    ("shell", "Shell commands", "Runs commands on this PC. Enable only if you trust the AI client."),
 ]
+
+
+# --------------------------------------------------------------------------
+# Theme palette & pure-Tkinter rounded widget primitives
+# --------------------------------------------------------------------------
+
+THEME = {
+    "bg": "#0a0a0b",              # near-black app background
+    "card": "#17191e",            # dark grey cards and panels
+    "secondary": "#262a33",       # secondary buttons & Off pills
+    "secondary_hover": "#323743",
+    "secondary_press": "#1d2027",
+    "border": "#2b2f38",          # borders and dividers
+    "text": "#f4f4f5",            # main text
+    "muted": "#a1a1aa",           # muted text
+    "accent": "#5ec4f2",          # sky blue
+    "accent_hover": "#7ed1f5",
+    "accent_press": "#3fb0e3",
+    "accent_ink": "#09131a",      # dark ink on sky blue
+    "ok": "#4ade80",              # bridge running green
+    "danger_text": "#f06c7a",     # warning pink/red
+    "danger_bg": "#221215",       # dark maroon danger bar
+    "danger_border": "#3b1e23",
+    "danger_btn": "#c9312a",      # solid red emergency disconnect
+    "danger_btn_hover": "#dc3f38",
+    "danger_btn_press": "#a6241f",
+    "danger_outline": "#c95d6a",  # outlined kill switch / enable anyway
+    "danger_outline_fg": "#f4a6ae",
+    "danger_outline_hover": "#35191e",
+    "danger_outline_press": "#441e25",
+    "disabled_bg": "#1d2026",
+    "disabled_fg": "#5f6673",
+    "disabled_outline": "#252932",
+    "input_bg": "#0f1014",
+}
+
+
+def _draw_rrect(canvas, x1, y1, x2, y2, r, fill, tags=()):
+    """Draw a filled rounded rectangle with true circular corners."""
+    w = x2 - x1
+    h = y2 - y1
+    if w <= 0 or h <= 0:
+        return
+    r = max(0, min(r, w / 2.0, h / 2.0))
+    if r < 1:
+        canvas.create_rectangle(x1, y1, x2, y2, fill=fill, outline="", tags=tags)
+        return
+    d = r * 2
+    canvas.create_arc(x1, y1, x1 + d, y1 + d, start=90, extent=90,
+                      fill=fill, outline="", style="pieslice", tags=tags)
+    canvas.create_arc(x2 - d, y1, x2, y1 + d, start=0, extent=90,
+                      fill=fill, outline="", style="pieslice", tags=tags)
+    canvas.create_arc(x1, y2 - d, x1 + d, y2, start=180, extent=90,
+                      fill=fill, outline="", style="pieslice", tags=tags)
+    canvas.create_arc(x2 - d, y2 - d, x2, y2, start=270, extent=90,
+                      fill=fill, outline="", style="pieslice", tags=tags)
+    canvas.create_rectangle(x1 + r, y1, x2 - r, y2, fill=fill, outline="", tags=tags)
+    canvas.create_rectangle(x1, y1 + r, x2, y2 - r, fill=fill, outline="", tags=tags)
+
+
+_SHAPE_CACHE = {}
+
+
+def _hex_to_rgb(color):
+    c = str(color).lstrip("#")
+    if len(c) == 3:
+        c = "".join(ch * 2 for ch in c)
+    return (int(c[0:2], 16), int(c[2:4], 16), int(c[4:6], 16))
+
+
+def _render_rrect_image(w, h, r, fill, outline=None, border_width=0, bg=None,
+                        key_transparent=False):
+    """Render a 4x-supersampled, LANCZOS-downscaled rounded rectangle or circle
+    as a cached ImageTk.PhotoImage composited cleanly onto `bg`. When
+    key_transparent=True (for Windows -transparentcolor overlays), pixels
+    outside the rounded silhouette snap to exact `bg` so no dark/light fringe
+    persists around transparent corners."""
+    if Image is None or w <= 0 or h <= 0:
+        return None
+    w = max(1, int(round(w)))
+    h = max(1, int(round(h)))
+    r = max(0.0, min(float(r), w / 2.0, h / 2.0))
+    bw = max(0, int(round(border_width))) if outline else 0
+    bg_hex = (bg or THEME["bg"]).lower()
+    fill_hex = fill.lower()
+    out_hex = outline.lower() if (outline and bw > 0) else ""
+    key = (w, h, round(r, 1), fill_hex, out_hex, bw, bg_hex, bool(key_transparent))
+    cached = _SHAPE_CACHE.get(key)
+    if cached is not None:
+        return cached
+    scale = 4
+    sw, sh = w * scale, h * scale
+    sr = r * scale
+    sbw = bw * scale
+    bg_rgb = _hex_to_rgb(bg_hex)
+    img = Image.new("RGB", (sw, sh), bg_rgb)
+    draw = ImageDraw.Draw(img)
+    if out_hex and sbw > 0:
+        draw.rounded_rectangle((0, 0, sw - 1, sh - 1), radius=sr,
+                               fill=_hex_to_rgb(out_hex))
+        ir = max(0.0, sr - sbw)
+        draw.rounded_rectangle((sbw, sbw, sw - 1 - sbw, sh - 1 - sbw),
+                               radius=ir, fill=_hex_to_rgb(fill_hex))
+    else:
+        draw.rounded_rectangle((0, 0, sw - 1, sh - 1), radius=sr,
+                               fill=_hex_to_rgb(fill_hex))
+    resized = img.resize((w, h), Image.Resampling.LANCZOS)
+    if key_transparent:
+        mask = Image.new("L", (sw, sh), 0)
+        ImageDraw.Draw(mask).rounded_rectangle((0, 0, sw - 1, sh - 1),
+                                               radius=sr, fill=255)
+        mask = mask.resize((w, h), Image.Resampling.LANCZOS)
+        # Snap outside-silhouette pixels to exact colorkey so zero fringe remains
+        key_img = Image.new("RGB", (w, h), bg_rgb)
+        hard = mask.point(lambda a: 255 if a >= 180 else 0)
+        resized = Image.composite(resized, key_img, hard)
+    photo = ImageTk.PhotoImage(resized)
+    if len(_SHAPE_CACHE) > 256:
+        for old_key in list(_SHAPE_CACHE.keys())[:128]:
+            _SHAPE_CACHE.pop(old_key, None)
+    _SHAPE_CACHE[key] = photo
+    return photo
+
+
+def _apply_window_icon(win, is_root=False):
+    """Apply the bundled app icon (icon.ico preferred on Windows)."""
+    ico_path = resource_path("icon.ico")
+    applied = False
+    if IS_WINDOWS and os.path.exists(ico_path):
+        try:
+            if is_root:
+                win.iconbitmap(default=ico_path)
+            win.iconbitmap(ico_path)
+            applied = True
+        except Exception:
+            pass
+    if not applied:
+        png_path = resource_path("icon.png")
+        if os.path.exists(png_path):
+            try:
+                img = tk.PhotoImage(file=png_path)
+                win._app_icon_img = img
+                win.iconphoto(is_root, img)
+            except Exception:
+                pass
+
+
+def _draw_rrect_bordered(canvas, x1, y1, x2, y2, r, fill, outline=None,
+                         border_width=1, bg=None, key_transparent=False, tags=()):
+    """Draw a rounded rect using the 4x-supersampled PIL helper when available,
+    falling back to pure-Tkinter arcs if Pillow is absent."""
+    w = int(round(x2 - x1))
+    h = int(round(y2 - y1))
+    if w <= 0 or h <= 0:
+        return None
+    photo = _render_rrect_image(w, h, r, fill=fill, outline=outline,
+                                border_width=border_width,
+                                bg=bg or canvas.cget("bg"),
+                                key_transparent=key_transparent)
+    if photo is not None:
+        canvas.create_image(x1, y1, image=photo, anchor="nw", tags=tags)
+        return photo
+    if outline and border_width > 0:
+        _draw_rrect(canvas, x1, y1, x2, y2, r, fill=outline, tags=tags)
+        _draw_rrect(canvas, x1 + border_width, y1 + border_width,
+                    x2 - border_width, y2 - border_width,
+                    max(0, r - border_width), fill=fill, tags=tags)
+    else:
+        _draw_rrect(canvas, x1, y1, x2, y2, r, fill=fill, tags=tags)
+    return None
+
+
+def _work_area():
+    """Return usable desktop work area (w, h) in physical pixels."""
+    if IS_WINDOWS:
+        try:
+            class RECT(ctypes.Structure):
+                _fields_ = [("left", ctypes.c_long), ("top", ctypes.c_long),
+                            ("right", ctypes.c_long), ("bottom", ctypes.c_long)]
+            rect = RECT()
+            if ctypes.windll.user32.SystemParametersInfoW(48, 0, ctypes.byref(rect), 0):
+                return rect.right - rect.left, rect.bottom - rect.top
+        except Exception:
+            pass
+    return screen_size()
+
+
+class RoundedButton(tk.Canvas if tk else object):
+    """Canvas-drawn rounded button with hover, pressed, focused, and disabled states."""
+
+    def __init__(self, parent, text="", command=None, bg=None,
+                 fill=None, hover_fill=None, press_fill=None,
+                 fg=None, outline=None, outline_width=1,
+                 disabled_fill=None, disabled_fg=None, disabled_outline=None,
+                 font=None, radius=9, height=42, min_width=0, padx=18,
+                 state="normal", takefocus=1):
+        bg = bg if bg is not None else THEME["bg"]
+        self._fill = fill if fill is not None else THEME["secondary"]
+        self._hover_fill = hover_fill if hover_fill is not None else self._fill
+        self._press_fill = press_fill if press_fill is not None else self._fill
+        self._fg = fg if fg is not None else THEME["text"]
+        self._outline = outline
+        self._outline_width = outline_width
+        self._disabled_fill = disabled_fill if disabled_fill is not None else THEME["disabled_bg"]
+        self._disabled_fg = disabled_fg if disabled_fg is not None else THEME["disabled_fg"]
+        self._disabled_outline = disabled_outline
+        self._text = text
+        self._command = command
+        self._font = font or (FONT_BODY, 10, "bold")
+        self._radius = radius
+        self._height = height
+        self._min_width = min_width
+        self._padx = padx
+        self._state = state
+        self._hovered = False
+        self._pressed = False
+        self._focused = False
+
+        init_w = self._calc_width()
+        super().__init__(parent, width=init_w, height=height, bg=bg,
+                         highlightthickness=0, bd=0, takefocus=takefocus,
+                         cursor="hand2" if state == "normal" else "arrow")
+        self.bind("<Configure>", lambda _e: self._redraw())
+        self.bind("<Enter>", self._on_enter)
+        self.bind("<Leave>", self._on_leave)
+        self.bind("<ButtonPress-1>", self._on_press)
+        self.bind("<ButtonRelease-1>", self._on_release)
+        self.bind("<FocusIn>", self._on_focus_in)
+        self.bind("<FocusOut>", self._on_focus_out)
+        self.bind("<Return>", self._on_key_activate)
+        self.bind("<space>", self._on_key_activate)
+        self._redraw()
+
+    def _calc_width(self):
+        if tkfont is None:
+            return max(self._min_width, len(self._text) * 9 + self._padx * 2)
+        try:
+            tw = tkfont.Font(font=self._font).measure(self._text)
+        except Exception:
+            tw = len(self._text) * 9
+        return max(self._min_width, tw + self._padx * 2)
+
+    def _on_enter(self, _e):
+        self._hovered = True
+        self._redraw()
+
+    def _on_leave(self, _e):
+        self._hovered = False
+        self._pressed = False
+        self._redraw()
+
+    def _on_press(self, _e):
+        if self._state != "normal":
+            return
+        self._pressed = True
+        self._redraw()
+
+    def _on_release(self, e):
+        was_pressed = self._pressed
+        self._pressed = False
+        self._redraw()
+        if (was_pressed and self._state == "normal" and self._command
+                and 0 <= e.x <= self.winfo_width()
+                and 0 <= e.y <= self.winfo_height()):
+            self._command()
+
+    def _on_focus_in(self, _e):
+        self._focused = True
+        self._redraw()
+
+    def _on_focus_out(self, _e):
+        self._focused = False
+        self._redraw()
+
+    def _on_key_activate(self, _e):
+        if self._state == "normal" and self._command:
+            self._command()
+
+    def set_config(self, **kw):
+        text_changed = False
+        for k, v in kw.items():
+            if k == "text" and v != self._text:
+                self._text = v
+                text_changed = True
+            elif k == "fill":
+                self._fill = v
+            elif k == "hover_fill":
+                self._hover_fill = v
+            elif k == "press_fill":
+                self._press_fill = v
+            elif k == "fg":
+                self._fg = v
+            elif k == "outline":
+                self._outline = v
+            elif k == "outline_width":
+                self._outline_width = v
+            elif k == "state":
+                self._state = v
+                super().configure(cursor="hand2" if v == "normal" else "arrow")
+                if v != "normal":
+                    self._pressed = False
+        if text_changed:
+            super().configure(width=self._calc_width())
+        self._redraw()
+
+    def _redraw(self):
+        self.delete("all")
+        w = max(self.winfo_width(), self._calc_width() if self.winfo_width() <= 1 else 0)
+        h = max(self.winfo_height(), self._height if self.winfo_height() <= 1 else 0)
+        if w <= 2 or h <= 2:
+            return
+        if self._state != "normal":
+            fill = self._disabled_fill
+            fg = self._disabled_fg
+            outline = self._disabled_outline
+            bw = self._outline_width if outline else 0
+        else:
+            if self._pressed:
+                fill = self._press_fill
+            elif self._hovered:
+                fill = self._hover_fill
+            else:
+                fill = self._fill
+            fg = self._fg
+            outline = THEME["accent"] if (self._focused and not self._outline) else self._outline
+            bw = 2 if self._focused else self._outline_width
+        self._bg_img = _draw_rrect_bordered(
+            self, 0, 0, w, h, self._radius,
+            fill=fill, outline=outline, border_width=bw, bg=self.cget("bg"))
+        self.create_text(w / 2.0, h / 2.0, text=self._text,
+                         fill=fg, font=self._font, tags="label")
+
+
+class TogglePill(tk.Canvas if tk else object):
+    """Capsule pill toggle (On = sky blue, Off = grey). Does NOT self-toggle."""
+
+    W, H = 76, 36
+
+    def __init__(self, parent, value=False, command=None, bg=None, font=None):
+        bg = bg if bg is not None else THEME["bg"]
+        self._value = bool(value)
+        self._command = command
+        self._font = font or (FONT_BODY, 10, "bold")
+        self._hovered = False
+        self._pressed = False
+        super().__init__(parent, width=self.W, height=self.H, bg=bg,
+                         highlightthickness=0, bd=0, cursor="hand2", takefocus=1)
+        self.bind("<Enter>", lambda _e: self._set_state(hovered=True))
+        self.bind("<Leave>", lambda _e: self._set_state(hovered=False, pressed=False))
+        self.bind("<ButtonPress-1>", lambda _e: self._set_state(pressed=True))
+        self.bind("<ButtonRelease-1>", self._on_release)
+        self.bind("<Return>", lambda _e: self._command() if self._command else None)
+        self.bind("<space>", lambda _e: self._command() if self._command else None)
+        self._redraw()
+
+    def _set_state(self, hovered=None, pressed=None):
+        if hovered is not None:
+            self._hovered = hovered
+        if pressed is not None:
+            self._pressed = pressed
+        self._redraw()
+
+    def _on_release(self, e):
+        was_pressed = self._pressed
+        self._pressed = False
+        self._redraw()
+        if (was_pressed and self._command
+                and 0 <= e.x <= self.W and 0 <= e.y <= self.H):
+            self._command()
+
+    def set_value(self, value):
+        value = bool(value)
+        if value != self._value:
+            self._value = value
+            self._redraw()
+
+    def get_value(self):
+        return self._value
+
+    def _redraw(self):
+        self.delete("all")
+        if self._value:
+            if self._pressed:
+                fill = THEME["accent_press"]
+            elif self._hovered:
+                fill = THEME["accent_hover"]
+            else:
+                fill = THEME["accent"]
+            fg = THEME["accent_ink"]
+            text = "On"
+        else:
+            if self._pressed:
+                fill = THEME["secondary_press"]
+            elif self._hovered:
+                fill = THEME["secondary_hover"]
+            else:
+                fill = THEME["secondary"]
+            fg = THEME["text"]
+            text = "Off"
+        self._bg_img = _draw_rrect_bordered(
+            self, 0, 0, self.W, self.H, self.H / 2.0,
+            fill=fill, bg=self.cget("bg"))
+        self.create_text(self.W / 2.0, self.H / 2.0, text=text,
+                         fill=fg, font=self._font, tags="label")
+
+
+class RoundedCard(tk.Canvas if tk else object):
+    """Canvas-drawn rounded container holding an inner tk.Frame."""
+
+    def __init__(self, parent, bg=None, fill=None, outline=None,
+                 border_width=1, radius=14, padx=20, pady=18, init_width=1):
+        bg = bg if bg is not None else THEME["bg"]
+        self._fill = fill if fill is not None else THEME["card"]
+        self._outline = outline
+        self._bw = border_width
+        self._radius = radius
+        self._padx = padx
+        self._pady = pady
+        super().__init__(parent, width=init_width, height=1, bg=bg,
+                         highlightthickness=0, bd=0)
+        self.inner = tk.Frame(self, bg=self._fill)
+        self._win_id = self.create_window(padx, pady, window=self.inner, anchor="nw")
+        self.bind("<Configure>", self._on_configure)
+        self.inner.bind("<Configure>", lambda _e: self.after_idle(self._sync_height))
+        self._sync_pending = False
+
+    def refresh(self):
+        self._sync_height()
+
+    def _sync_height(self, _e=None):
+        try:
+            self.inner.update_idletasks()
+            req_h = self.inner.winfo_reqheight() + self._pady * 2
+            cur_h = int(float(self.cget("height") or 0))
+            if cur_h != req_h and req_h > 0:
+                self.configure(height=req_h)
+            self._redraw()
+        except Exception:
+            pass
+
+    def _on_configure(self, e):
+        inner_w = max(1, e.width - self._padx * 2)
+        self.itemconfigure(self._win_id, width=inner_w)
+        self._redraw()
+        self.after_idle(self._sync_height)
+
+    def _redraw(self):
+        self.delete("bg")
+        w = self.winfo_width()
+        h = self.winfo_height()
+        if w <= 2 or h <= 2:
+            return
+        self._bg_img = _draw_rrect_bordered(
+            self, 0, 0, w, h, self._radius,
+            fill=self._fill, outline=self._outline,
+            border_width=self._bw, bg=self.cget("bg"), tags=("bg",))
+        self.tag_lower("bg")
+
+
+class SpacingCodeDisplay(tk.Canvas if tk else object):
+    """Renders the pairing code digits in huge sky-blue Space Grotesk with wide tracking."""
+
+    def __init__(self, parent, code="", bg=None, fg=None, font=None,
+                 tracking=14, height=62):
+        self._code = str(code)
+        self._fg = fg or THEME["accent"]
+        self._font = font or (FONT_DISPLAY, 36, "bold")
+        self._tracking = tracking
+        self._height = height
+        super().__init__(parent, bg=bg or THEME["card"], height=height,
+                         highlightthickness=0, bd=0)
+        self.bind("<Configure>", lambda _e: self._redraw())
+        self._redraw()
+
+    def set_code(self, code):
+        self._code = str(code)
+        self._redraw()
+
+    def get_code(self):
+        return self._code
+
+    def _redraw(self):
+        self.delete("all")
+        if not self._code:
+            return
+        try:
+            f = tkfont.Font(font=self._font)
+            char_widths = [f.measure(ch) for ch in self._code]
+        except Exception:
+            char_widths = [28] * len(self._code)
+        total_w = sum(char_widths) + self._tracking * max(0, len(self._code) - 1)
+        x = 0.0
+        w = self.winfo_width()
+        if w > total_w:
+            x = 0.0  # left-aligned to match reference image
+        y = max(self._height, self.winfo_height()) / 2.0
+        for ch, cw in zip(self._code, char_widths):
+            self.create_text(x + cw / 2.0, y, text=ch, fill=self._fg,
+                             font=self._font, tags="code")
+            x += cw + self._tracking
 
 
 GWL_EXSTYLE = -20
@@ -1843,6 +2087,14 @@ LWA_ALPHA = 0x2
 KEY_COLORREF = 0x00030201  # COLORREF for #010203 (BGR)
 
 
+def _hex_to_colorref(hex_color):
+    try:
+        r, g, b = _hex_to_rgb(hex_color)
+        return (b << 16) | (g << 8) | r
+    except Exception:
+        return KEY_COLORREF
+
+
 def _apply_overlay_styles(win, click_through=False):
     """Extended styles + layered attributes. CRITICAL: adding WS_EX_LAYERED
     via SetWindowLong without SetLayeredWindowAttributes leaves alpha=0
@@ -1858,7 +2110,13 @@ def _apply_overlay_styles(win, click_through=False):
         style = user32.GetWindowLongW(hwnd, GWL_EXSTYLE)
         user32.SetWindowLongW(hwnd, GWL_EXSTYLE,
                               (style | add) & ~WS_EX_APPWINDOW)
-        user32.SetLayeredWindowAttributes(hwnd, KEY_COLORREF, 255,
+        ck_hex = ""
+        try:
+            ck_hex = str(win.attributes("-transparentcolor") or "")
+        except Exception:
+            pass
+        colorkey = _hex_to_colorref(ck_hex) if ck_hex.startswith("#") else KEY_COLORREF
+        user32.SetLayeredWindowAttributes(hwnd, colorkey, 255,
                                           LWA_COLORKEY | LWA_ALPHA)
     except Exception as e:
         STATE.log("Overlay style error: %s" % e)
@@ -2019,134 +2277,161 @@ class RainbowBorder:
 
 
 class ControlBar:
-    """Floating pill bar: light-blue rounded bar, status label, mic button
-    (push-to-talk toggle), black circular stop button. Click label ->
-    chat panel. Draggable. Always on top, shown without activation."""
+    """Floating pill bar: dark grey rounded bar, status label, pause button,
+    red circular stop button. Click label -> simple control panel. Draggable.
+    Always on top, shown without activation."""
 
-    W, H = 408, 58
-    PANEL_H = 348
-    # v1.0 dark modern theme (tkinter stdlib only; overlay/DPI logic unchanged)
-    PILL = "#111827"        # near-black slate
-    PILL_DARK = "#38bdf8"   # sky accent border
-    PILL_PAUSED = "#f59e0b" # amber border while sharing is paused
-    INK = "#f8fafc"         # near-white text on the dark pill
-    PANEL_BG = "#0f172a"
-    PANEL_CARD = "#1e293b"
-    PANEL_MUTED = "#94a3b8"
+    W, H = 420, 58
+    PANEL_H = 196
+    KEY = "#111317"  # dark key close to pill bg so antialiased edges leave no light fringe
+    PILL = THEME["card"]
+    PILL_DARK = THEME["accent"]
+    PILL_PAUSED = THEME["danger_text"]
+    INK = THEME["text"]
+    PANEL_BG = THEME["bg"]
+    PANEL_CARD = THEME["card"]
+    PANEL_MUTED = THEME["muted"]
 
     def __init__(self, root, dashboard):
         self.root = root
         self.dashboard = dashboard
-        self.chat_history = []
         self.expanded = False
         self._drag = None
-        self.listening = False
-        self.voice_holder = {}
-        self.last_transcript = ""
         self.status_text = "Control computer"
 
         w, _h = screen_size()
         self.win = tk.Toplevel(root)
         self.win.overrideredirect(True)
         self.win.attributes("-topmost", True)
-        self.win.configure(bg="#010203")
+        self.win.configure(bg=self.KEY)
         try:
-            self.win.attributes("-transparentcolor", "#010203")
+            self.win.attributes("-transparentcolor", self.KEY)
         except Exception:
             pass
         self.win.geometry("%dx%d+%d+%d" % (self.W, self.H, (w - self.W) // 2, 14))
 
         self.canvas = tk.Canvas(self.win, width=self.W, height=self.H,
-                                bg="#010203", highlightthickness=0, bd=0)
+                                bg=self.KEY, highlightthickness=0, bd=0)
         self.canvas.pack()
         self._draw_pill()
         self.canvas.bind("<Button-1>", self._on_click)
         self.canvas.bind("<B1-Motion>", self._on_drag)
 
-        # --- expandable chat panel ---
-        self.panel = tk.Frame(self.win, bg=self.PANEL_BG, bd=1, relief="solid")
+        # --- simplified expandable control panel ---
+        self.panel = tk.Frame(self.win, bg=self.PANEL_BG,
+                              highlightbackground=THEME["border"],
+                              highlightthickness=1, bd=0)
         self.panel_status = tk.Label(
-            self.panel, text="Ready", anchor="w", bg=self.PANEL_CARD, fg=self.INK,
-            font=("Segoe UI", 9, "bold"), padx=8, pady=4)
+            self.panel, text="Bridge stopped • Screen sharing off",
+            anchor="w", bg=self.PANEL_CARD, fg=self.INK,
+            font=(FONT_BODY, 9, "bold"), padx=14, pady=9)
         self.panel_status.pack(fill="x")
-        self.chat_out = scrolledtext.ScrolledText(
-            self.panel, width=46, height=9, wrap="word",
-            font=("Segoe UI", 9), state="disabled", bg="#020617", fg="#e2e8f0",
-            insertbackground="#e2e8f0")
-        self.chat_out.pack(padx=6, pady=6, fill="both", expand=True)
-        row = tk.Frame(self.panel, bg=self.PANEL_BG)
-        row.pack(fill="x", padx=6)
-        self.chat_in = tk.Entry(row, font=("Segoe UI", 10), bg="#020617",
-                                fg="#e2e8f0", insertbackground="#e2e8f0",
-                                relief="flat")
-        self.chat_in.pack(side="left", fill="x", expand=True)
-        self.chat_in.bind("<Return>", lambda _e: self._send_chat())
-        tk.Button(row, text="Send", command=self._send_chat,
-                  bg="#1f7ac0", fg="white", relief="flat", padx=10).pack(
-                      side="left", padx=4)
-        row2 = tk.Frame(self.panel, bg=self.PANEL_BG)
-        row2.pack(fill="x", padx=6, pady=6)
-        tk.Button(row2, text="🎤 Voice", command=self._voice, fg="#e2e8f0",
-                  relief="flat", bg="#1e3a5f", padx=8).pack(side="left")
-        tk.Button(row2, text="Send to Muse", command=self._send_to_claude,
-                  fg="#e2e8f0", relief="flat", bg="#1e3a5f", padx=8).pack(
-                      side="left", padx=4)
-        tk.Button(row2, text="Copy connect info",
-                  command=self._copy_connect_info, fg="#e2e8f0",
-                  relief="flat", bg="#1e3a5f", padx=8).pack(side="left")
-        tk.Label(self.panel, bg=self.PANEL_BG, fg=self.PANEL_MUTED,
-                 font=("Segoe UI", 8),
-                 anchor="w", justify="left", padx=8,
-                 text="Voice commands (no key needed): 'open notepad', "
-                      "'type hello', 'press enter', 'screenshot', 'stop'.\n"
-                      "Muse is not embedded in this bar - Muse connects "
-                      "to this PC (IP + code: Copy connect info).").pack(
-                          fill="x", pady=(0, 6))
+        tk.Frame(self.panel, bg=THEME["border"], height=1).pack(fill="x")
+
+        btns = tk.Frame(self.panel, bg=self.PANEL_BG, padx=14, pady=12)
+        btns.pack(fill="both", expand=True)
+
+        self.panel_pause_btn = RoundedButton(
+            btns, text="Pause screen share",
+            command=self._toggle_pause,
+            bg=self.PANEL_BG, fill=THEME["secondary"],
+            hover_fill=THEME["secondary_hover"],
+            press_fill=THEME["secondary_press"],
+            fg=THEME["text"],
+            disabled_fill=THEME["disabled_bg"],
+            disabled_fg=THEME["disabled_fg"],
+            font=(FONT_BODY, 10, "bold"),
+            radius=9, height=38, padx=16, state="disabled")
+        self.panel_pause_btn.pack(fill="x", pady=(0, 8))
+
+        self.copy_info_btn = RoundedButton(
+            btns, text="Copy connect info", command=self._copy_connect_info,
+            bg=self.PANEL_BG, fill=THEME["secondary"],
+            hover_fill=THEME["secondary_hover"],
+            press_fill=THEME["secondary_press"],
+            fg=THEME["text"], font=(FONT_BODY, 10, "bold"),
+            radius=9, height=38, padx=16)
+        self.copy_info_btn.pack(fill="x", pady=(0, 8))
+
+        self.open_dash_btn = RoundedButton(
+            btns, text="Open dashboard", command=self._open_dashboard,
+            bg=self.PANEL_BG, fill=THEME["accent"],
+            hover_fill=THEME["accent_hover"], press_fill=THEME["accent_press"],
+            fg=THEME["accent_ink"], font=(FONT_BODY, 10, "bold"),
+            radius=9, height=38, padx=16)
+        self.open_dash_btn.pack(fill="x")
+
         self.win.withdraw()
-        self._chat_note()
 
     # -- drawing ---------------------------------------------------------
     def _draw_pill(self):
         c = self.canvas
         c.delete("all")
+        self._pill_imgs = []
         r = self.H // 2
         border = self.PILL_PAUSED if STATE.sharing_paused else self.PILL_DARK
-        c.create_oval(2, 2, self.H - 2, self.H - 2, fill=self.PILL,
-                      outline=border, width=2)
-        c.create_oval(self.W - self.H + 2, 2, self.W - 2, self.H - 2,
-                      fill=self.PILL, outline=border, width=2)
-        c.create_rectangle(r, 2, self.W - r, self.H - 2, fill=self.PILL, outline="")
-        c.create_line(r, 2, self.W - r, 2, fill=border, width=2)
-        c.create_line(r, self.H - 2, self.W - r, self.H - 2,
-                      fill=border, width=2)
-        # live dot
-        dot = ("#e53935" if self.listening
-               else "#ef6c00" if STATE.sharing_paused else "#0a7d2c")
-        c.create_oval(20, r - 5, 30, r + 5, fill=dot, outline="")
+        self._pill_imgs.append(_draw_rrect_bordered(
+            c, 0, 0, self.W, self.H, r,
+            fill=self.PILL, outline=border, border_width=2,
+            bg=self.KEY, key_transparent=True))
+        # live dot (supersampled circle)
+        dot = THEME["danger_text"] if STATE.sharing_paused else THEME["ok"]
+        self._pill_imgs.append(_draw_rrect_bordered(
+            c, 20, r - 5, 30, r + 5, 5, fill=dot, bg=self.PILL))
         c.create_text(38, r, text=self.status_text, anchor="w",
-                      font=("Segoe UI", 12, "bold"), fill=self.INK, tags="label")
-        # mic button
-        mx = self.W - 94
-        mic_bg = "#7f1d1d" if self.listening else "#1e293b"
-        c.create_oval(mx - 18, r - 18, mx + 18, r + 18, fill=mic_bg,
-                      outline="#ef4444" if self.listening else "#475569",
-                      width=2, tags="mic")
-        c.create_oval(mx - 5, r - 12, mx + 5, r + 3, fill=self.INK,
-                      outline="", tags="mic")
-        c.create_arc(mx - 9, r - 6, mx + 9, r + 11, start=180, extent=180,
-                     style="arc", width=2, outline=self.INK, tags="mic")
-        c.create_line(mx, r + 11, mx, r + 15, width=2, fill=self.INK, tags="mic")
-        # black circular stop button
+                      font=(FONT_BODY, 11, "bold"), fill=self.INK, tags="label")
+        # pause/resume screen sharing circle (supersampled)
+        px = self.W - 94
+        pause_bg = "#35191e" if STATE.sharing_paused else THEME["secondary"]
+        pause_outline = THEME["danger_text"] if STATE.sharing_paused else "#3a404d"
+        self._pill_imgs.append(_draw_rrect_bordered(
+            c, px - 18, r - 18, px + 18, r + 18, 18,
+            fill=pause_bg, outline=pause_outline, border_width=2,
+            bg=self.PILL, tags="pause"))
+        if STATE.sharing_paused:
+            c.create_polygon(px - 4, r - 7, px - 4, r + 7, px + 8, r,
+                             fill=self.INK, outline="", tags="pause")
+        else:
+            c.create_rectangle(px - 7, r - 7, px - 2, r + 7, fill=self.INK,
+                               outline="", tags="pause")
+            c.create_rectangle(px + 2, r - 7, px + 7, r + 7, fill=self.INK,
+                               outline="", tags="pause")
+        # red circular stop button (supersampled)
         sx = self.W - 36
-        c.create_oval(sx - 19, r - 19, sx + 19, r + 19, fill="black",
-                      outline="#f8fafc", width=2, tags="stop")
+        self._pill_imgs.append(_draw_rrect_bordered(
+            c, sx - 18, r - 18, sx + 18, r + 18, 18,
+            fill=THEME["danger_btn"], outline="#e05650", border_width=1,
+            bg=self.PILL, tags="stop"))
         c.create_rectangle(sx - 6, r - 6, sx + 6, r + 6, fill="white",
                            outline="", tags="stop")
 
     def _set_status(self, text):
         self.status_text = text[:34]
-        self.panel_status.configure(text=text)
         self._draw_pill()
+
+    def sync_panel(self):
+        bridge = "Bridge active" if STATE.server else "Bridge stopped"
+        if STATE.sharing_paused:
+            share = "PAUSED — screen hidden"
+            fg = THEME["danger_text"]
+            self.panel_pause_btn.set_config(
+                text="Resume screen share", state="normal",
+                fill=THEME["accent"], hover_fill=THEME["accent_hover"],
+                press_fill=THEME["accent_press"], fg=THEME["accent_ink"])
+        elif STATE.perm("screen_sharing"):
+            share = "Screen sharing on"
+            fg = THEME["ok"] if STATE.server else THEME["text"]
+            self.panel_pause_btn.set_config(
+                text="Pause screen share", state="normal",
+                fill=THEME["secondary"], hover_fill=THEME["secondary_hover"],
+                press_fill=THEME["secondary_press"], fg=THEME["text"])
+        else:
+            share = "Screen sharing off"
+            fg = THEME["text"]
+            self.panel_pause_btn.set_config(
+                text="Pause screen share", state="disabled",
+                fill=THEME["secondary"], fg=THEME["text"])
+        self.panel_status.configure(text="%s • %s" % (bridge, share), fg=fg)
 
     # -- interaction -----------------------------------------------------
     def _on_click(self, event):
@@ -2154,8 +2439,9 @@ class ControlBar:
         if x >= self.W - 60:                    # stop button
             emergency_disconnect(source="control bar stop button")
             return
-        if self.W - 120 <= x < self.W - 68:     # mic button
-            self._voice()
+        if self.W - 120 <= x < self.W - 68:     # pause/resume screen sharing
+            set_sharing_paused(
+                not STATE.sharing_paused, source="control bar pause button")
             return
         self._drag = (event.x_root - self.win.winfo_x(),
                       event.y_root - self.win.winfo_y(), event.x, event.y)
@@ -2171,12 +2457,13 @@ class ControlBar:
     def toggle_panel(self):
         self.expanded = not self.expanded
         if self.expanded:
+            self.sync_panel()
             self.panel.pack(fill="both", expand=True)
-            self.win.geometry("%dx%d" % (self.W, self.H + self.PANEL_H))
-            # chat needs keyboard focus: allow activation while open
+            self.win.update_idletasks()
+            ph = max(self.PANEL_H, self.panel.winfo_reqheight())
+            self.win.geometry("%dx%d" % (self.W, self.H + ph))
             _set_exstyle(self.win, remove=WS_EX_NOACTIVATE)
             self.win.focus_force()
-            self.chat_in.focus_set()
         else:
             self.panel.pack_forget()
             self.win.geometry("%dx%d" % (self.W, self.H))
@@ -2194,26 +2481,10 @@ class ControlBar:
         else:
             _hide_win(self.win)
 
-    # -- chat ------------------------------------------------------------
-    def _chat_note(self):
-        if STATE.cfg.get("gemini_api_key", "").strip():
-            self._chat_print("Assistant ready. Type or press the mic - I can "
-                             "control this PC. Local voice commands also work: "
-                             "open notepad, type ..., press enter, screenshot, stop.")
-        else:
-            self._chat_print(
-                "Local voice commands work with no key: 'open notepad', "
-                "'type hello', 'press enter', 'screenshot', 'stop'.\n"
-                "For full chat: paste a FREE Gemini key in the dashboard, "
-                "OR press 'Send to Muse' - the message is copied and "
-                "muse.ai opens; paste there with Ctrl+V. Muse connects "
-                "to this PC using the IP + pairing code.")
-
-    def _chat_print(self, text):
-        self.chat_out.configure(state="normal")
-        self.chat_out.insert("end", text + "\n\n")
-        self.chat_out.see("end")
-        self.chat_out.configure(state="disabled")
+    def _toggle_pause(self):
+        if not STATE.perm("screen_sharing") and not STATE.sharing_paused:
+            return
+        set_sharing_paused(not STATE.sharing_paused, source="control bar panel")
 
     def _copy_text(self, text):
         self.win.clipboard_clear()
@@ -2221,292 +2492,360 @@ class ControlBar:
         self.win.update()
 
     def _copy_connect_info(self):
-        info = connect_info_text()
-        self._copy_text(info)
+        self._copy_text(connect_info_text())
         self._set_status("Connect info copied")
-        self._chat_print("Copied - send this to Muse:\n" + info)
+        STATE.log("Connect info copied to clipboard.")
 
-    def _send_to_claude(self, text=None):
-        text = (text if text is not None else
-                self.chat_in.get().strip() or self.last_transcript).strip()
-        if text:
-            self._copy_text(text)
-            self.chat_in.delete(0, "end")
-            self._chat_print("Copied for Muse: '%s'\n"
-                             "muse.ai is opening - paste in the chat "
-                             "with Ctrl+V and send." % text)
-        else:
-            self._chat_print("muse.ai is opening. For PC control, send Muse "
-                             "the 'Copy connect info' text.")
-        self._set_status("Opening Muse…")
-        webbrowser.open("https://muse.ai")
-
-    def _send_chat(self, text=None):
-        text = (text if text is not None else self.chat_in.get()).strip()
-        if not text:
-            return
-        self.chat_in.delete(0, "end")
-        self._chat_print("You: " + text)
-        if not STATE.cfg.get("gemini_api_key", "").strip():
-            self._send_to_claude(text)
-            return
-        self._set_status("Thinking…")
-
-        def work():
-            try:
-                reply = gemini_chat(
-                    text, self.chat_history,
-                    lambda s: self.win.after(0, lambda: self._set_status(s)))
-                self.win.after(0, lambda: (self._chat_print(reply),
-                                           self._set_status("Control computer")))
-            except Exception as e:
-                self.win.after(0, lambda: (self._chat_print("Error: %s" % e),
-                                           self._set_status("Control computer")))
-
-        threading.Thread(target=work, daemon=True).start()
-
-    # -- voice -----------------------------------------------------------
-    def _voice(self):
-        """Push-to-talk toggle: click = start listening, click again = cancel."""
-        if self.listening:
-            self.voice_holder["cancelled"] = True
-            proc = self.voice_holder.get("proc")
-            if proc:
-                try:
-                    proc.terminate()
-                except Exception:
-                    pass
-            return
-        if not self.expanded:
-            self.toggle_panel()
-        self.listening = True
-        self.voice_holder = {}
-        self._set_status("Listening... speak now")
-        self._chat_print("Listening... speak now (English works best). "
-                         "Press the mic again to cancel.")
-
-        def work():
-            try:
-                text = dictate_once(proc_holder=self.voice_holder)
-                self.win.after(0, lambda: self._voice_done(text=text))
-            except VoiceCancelled:
-                self.win.after(0, lambda: self._voice_done(cancelled=True))
-            except Exception as e:
-                self.win.after(0, lambda: self._voice_done(error=str(e)))
-
-        threading.Thread(target=work, daemon=True).start()
-
-    def _voice_done(self, text=None, error=None, cancelled=False):
-        self.listening = False
-        if cancelled:
-            self._set_status("Control computer")
-            self._chat_print("Voice cancelled.")
-            return
-        if error:
-            self._set_status("Voice error - see panel")
-            self._chat_print("Voice error: " + error)
-            return
-        self.last_transcript = text
-        self._set_status("Heard: %s" % text)
-        self._chat_print("Heard: '%s'" % text)
-        STATE.log("Voice heard: %s" % text[:160])
-        cmd = parse_voice_command(text)
-        if cmd:
-            def work():
-                try:
-                    msg = run_voice_command(cmd)
-                    self.win.after(0, lambda: (self._chat_print(msg),
-                                               self._set_status("Control computer")))
-                except Exception as e:
-                    self.win.after(0, lambda: (
-                        self._chat_print("Command fail: %s" % e),
-                        self._set_status("Control computer")))
-            threading.Thread(target=work, daemon=True).start()
-        elif STATE.cfg.get("gemini_api_key", "").strip():
-            self._send_chat(text)
-        else:
-            self._chat_print("That is not a local command and there is no Gemini "
-                             "key - sending it to Muse (copy + muse.ai).")
-            self._send_to_claude(text)
+    def _open_dashboard(self):
+        if self.dashboard:
+            self.dashboard.show_dashboard()
 
 
 
 class Dashboard(tk.Tk if tk else object):
-    # v1.0 dark modern theme: slate background, card surfaces, sky accent.
-    NAVY = "#020617"     # header
-    BLUE = "#0284c7"     # primary buttons
-    BG = "#0f172a"       # window background
-    CARD = "#1e293b"     # card / section surface
-    TEXT = "#e2e8f0"
-    MUTED = "#94a3b8"
-    ACCENT = "#38bdf8"
+    # Black & grey dashboard palette matching reference design
+    BG = THEME["bg"]
+    CARD = THEME["card"]
+    TEXT = THEME["text"]
+    MUTED = THEME["muted"]
+    ACCENT = THEME["accent"]
 
     def __init__(self):
+        register_bundled_fonts()
         super().__init__()
-        self.title(APP_NAME + " " + VERSION)
-        self.geometry("640x860")
-        self.minsize(600, 760)
+        resolve_ui_fonts(self)
+        self.title("%s %s" % (APP_NAME, VERSION))
+        _apply_window_icon(self, is_root=True)
         self.configure(bg=self.BG)
+        self.minsize(820, 560)
         STATE.ui = self
         self.perm_vars = {}
+        self.perm_pills = {}
+        self._power_dialog = None
 
-        header = tk.Frame(self, bg=self.NAVY)
-        header.pack(fill="x")
-        tk.Label(header, text="Muse Connect — Desktop Agent",
-                 font=("Segoe UI", 15, "bold"), bg=self.NAVY,
-                 fg="white").pack(pady=(10, 0))
-        tk.Label(header, text="Version %s  -  same protocol as the phone, on your PC"
-                               % VERSION,
-                 font=("Segoe UI", 9), bg=self.NAVY, fg="#7dd3fc").pack(pady=(0, 4))
-        self.status = tk.Label(header, text="● Bridge stopped", fg="#ff8a80",
-                               bg=self.NAVY, font=("Segoe UI", 11, "bold"))
-        self.status.pack(pady=(0, 10))
+        # Configure sleek dark ttk scrollbar (trough #17191e, thumb #2b2f38, hover #3a3f4a)
+        self._use_ttk_scroll = False
+        try:
+            from tkinter import ttk
+            style = ttk.Style(self)
+            style.theme_use("clam")
+            style.layout(
+                "Dark.Vertical.TScrollbar",
+                [("Vertical.Scrollbar.trough", {
+                    "sticky": "ns",
+                    "children": [("Vertical.Scrollbar.thumb", {
+                        "expand": "1",
+                        "sticky": "nswe",
+                    })],
+                })],
+            )
+            style.configure(
+                "Dark.Vertical.TScrollbar",
+                gripcount=0,
+                background="#2b2f38",
+                darkcolor="#2b2f38",
+                lightcolor="#2b2f38",
+                troughcolor="#17191e",
+                bordercolor="#17191e",
+                arrowcolor="#a1a1aa",
+                borderwidth=0,
+                relief="flat",
+                width=10,
+            )
+            style.map(
+                "Dark.Vertical.TScrollbar",
+                background=[("active", "#3a3f4a"),
+                            ("pressed", "#3a3f4a")],
+            )
+            self._ttk = ttk
+            self._use_ttk_scroll = True
+        except Exception:
+            pass
 
-        # connect card: pairing code + addresses (Muse connects IN here)
-        frame = tk.LabelFrame(self, text="Muse connects here (IP + code)",
-                              bg=self.CARD, fg=self.TEXT, font=("Segoe UI", 10, "bold"), bd=0, relief="flat")
-        frame.pack(fill="x", padx=12, pady=8)
-        top = tk.Frame(frame, bg=self.CARD)
-        top.pack(fill="x", padx=8, pady=6)
-        tk.Label(top, text="Pairing code:", bg=self.CARD, fg=self.TEXT,
-                 font=("Segoe UI", 10)).pack(side="left")
-        self.code_label = tk.Label(top, text=STATE.cfg["pairing_code"],
-                                   font=("Consolas", 24, "bold"), bg=self.CARD,
-                                   fg=self.ACCENT)
-        self.code_label.pack(side="left", padx=10)
-        tk.Button(top, text="Copy code", command=self._copy_code,
-                  relief="flat", bg="#1e3a5f", padx=8).pack(side="left")
-        tk.Button(top, text="Regenerate", command=self._regen,
-                  relief="flat", bg="#1e3a5f", fg="#e2e8f0", padx=8).pack(side="left", padx=6)
-        self.addr_label = tk.Label(frame, text="", font=("Consolas", 10),
-                                   bg=self.CARD, fg="#7dd3fc", justify="left",
-                                   anchor="w")
-        self.addr_label.pack(fill="x", padx=10)
-        brow = tk.Frame(frame, bg=self.CARD)
-        brow.pack(fill="x", padx=8, pady=6)
-        tk.Button(brow, text="Copy connect info (send this to Muse)",
-                  command=self._copy_connect_info, relief="flat",
-                  bg=self.BLUE, fg="white", padx=10, pady=4).pack(side="left")
-        tk.Label(frame, bg=self.CARD, fg=self.MUTED, font=("Segoe UI", 8),
-                 anchor="w", justify="left", padx=10, pady=2,
-                 text="Note: this bar cannot dial Muse - Muse connects to this "
-                      "PC at these addresses with the pairing code.").pack(
-                          fill="x")
+        # --- PINNED HEADER ---
+        header = tk.Frame(self, bg=self.BG, padx=32, pady=18)
+        header.pack(side="top", fill="x")
+        hleft = tk.Frame(header, bg=self.BG)
+        hleft.pack(side="left", fill="y")
+        self.title_label = tk.Label(
+            hleft, text=APP_NAME, font=(FONT_DISPLAY, 24, "bold"),
+            bg=self.BG, fg=self.TEXT, anchor="w")
+        self.title_label.pack(anchor="w")
+        tk.Label(
+            hleft, text="Desktop Agent, version %s" % VERSION,
+            font=(FONT_BODY, 10), bg=self.BG, fg=self.MUTED,
+            anchor="w").pack(anchor="w", pady=(2, 0))
 
-        # server controls
-        row = tk.Frame(self, bg=self.BG)
-        row.pack(pady=4)
-        self.start_btn = tk.Button(row, text="Start Bridge", width=16,
-                                   command=self._toggle_server, relief="flat",
-                                   bg=self.BLUE, fg="white",
-                                   font=("Segoe UI", 10, "bold"), pady=5)
-        self.start_btn.pack(side="left", padx=4)
-        tk.Button(row, text="EMERGENCY DISCONNECT", width=24, bg="#b00020",
-                  fg="white", relief="flat", font=("Segoe UI", 10, "bold"),
-                  pady=5,
-                  command=lambda: emergency_disconnect("dashboard")).pack(
-                      side="left", padx=4)
-        prow = tk.Frame(self, bg=self.BG)
-        prow.pack(pady=2)
-        self.pause_btn = tk.Button(
-            prow, text="Pause Screen Share", width=22, relief="flat",
-            bg="#ef6c00", fg="white", font=("Segoe UI", 10, "bold"), pady=5,
-            command=self._toggle_pause)
-        self.pause_btn.pack(side="left", padx=4)
+        hright = tk.Frame(header, bg=self.BG)
+        hright.pack(side="right", fill="y")
+        self.status = tk.Label(
+            hright, text="● Bridge stopped", fg=THEME["danger_text"],
+            bg=self.BG, font=(FONT_DISPLAY, 11, "bold"))
+        self.status.pack(side="left", padx=(0, 20), pady=12)
+        self.start_btn = RoundedButton(
+            hright, text="Start Bridge", command=self._toggle_server,
+            bg=self.BG, fill=THEME["accent"],
+            hover_fill=THEME["accent_hover"], press_fill=THEME["accent_press"],
+            fg=THEME["accent_ink"], font=(FONT_BODY, 11, "bold"),
+            radius=10, height=48, min_width=158, padx=22)
+        self.start_btn.pack(side="left", pady=4)
+
+        # --- PINNED BOTTOM DANGER BAR ---
+        danger_wrap = tk.Frame(self, bg=THEME["danger_border"])
+        danger_wrap.pack(side="bottom", fill="x")
+        danger_bar = tk.Frame(danger_wrap, bg=THEME["danger_bg"],
+                              padx=32, pady=14)
+        danger_bar.pack(fill="x", pady=(1, 0))
+
+        self.emergency_btn = RoundedButton(
+            danger_bar, text="Emergency disconnect",
+            command=lambda: emergency_disconnect("dashboard"),
+            bg=THEME["danger_bg"], fill=THEME["danger_btn"],
+            hover_fill=THEME["danger_btn_hover"],
+            press_fill=THEME["danger_btn_press"],
+            fg="#ffffff", font=(FONT_BODY, 10, "bold"),
+            radius=9, height=46, min_width=216, padx=22)
+        self.emergency_btn.pack(side="left")
+
+        kright = tk.Frame(danger_bar, bg=THEME["danger_bg"])
+        kright.pack(side="right")
+        self.shortcut_label = tk.Label(
+            kright, text=KILLSWITCH_HOTKEY,
+            bg=THEME["danger_bg"], fg=self.MUTED, font=(FONT_BODY, 10))
+        self.shortcut_label.pack(side="left", padx=(0, 14))
+        self.kill_btn = RoundedButton(
+            kright, text="Kill switch: close app",
+            command=lambda: killswitch("dashboard button"),
+            bg=THEME["danger_bg"], fill=THEME["danger_bg"],
+            hover_fill=THEME["danger_outline_hover"],
+            press_fill=THEME["danger_outline_press"],
+            fg=THEME["danger_outline_fg"],
+            outline=THEME["danger_outline"], outline_width=1,
+            font=(FONT_BODY, 10, "bold"),
+            radius=9, height=46, min_width=206, padx=22)
+        self.kill_btn.pack(side="left")
+
+        # --- SCROLLABLE BODY ---
+        body_outer = tk.Frame(self, bg=self.BG)
+        body_outer.pack(side="top", fill="both", expand=True)
+
+        self.scroll_canvas = tk.Canvas(
+            body_outer, bg=self.BG, highlightthickness=0, bd=0)
+        if self._use_ttk_scroll:
+            self.vscroll = self._ttk.Scrollbar(
+                body_outer, orient="vertical",
+                command=self.scroll_canvas.yview,
+                style="Dark.Vertical.TScrollbar")
+        else:
+            self.vscroll = tk.Scrollbar(
+                body_outer, orient="vertical",
+                command=self.scroll_canvas.yview)
+        self.scroll_canvas.configure(yscrollcommand=self.vscroll.set)
+        self.vscroll.pack(side="right", fill="y")
+        self.scroll_canvas.pack(side="left", fill="both", expand=True)
+
+        self.content = tk.Frame(self.scroll_canvas, bg=self.BG)
+        self._content_win = self.scroll_canvas.create_window(
+            (0, 0), window=self.content, anchor="nw")
+        self.content.bind("<Configure>", self._on_content_configure)
+        self.scroll_canvas.bind("<Configure>", self._on_canvas_configure)
+        self.bind_all("<MouseWheel>", self._on_mousewheel)
+
+        # --- MAIN TWO-COLUMN DASHBOARD (matches reference layout) ---
+        self.main_grid = tk.Frame(self.content, bg=self.BG, padx=32)
+        self.main_grid.pack(fill="x", pady=(6, 20))
+        self.main_grid.columnconfigure(0, weight=42, uniform="cols")
+        self.main_grid.columnconfigure(1, weight=58, uniform="cols")
+
+        # LEFT COLUMN: Pairing code card
+        left_col = tk.Frame(self.main_grid, bg=self.BG)
+        left_col.grid(row=0, column=0, sticky="new", padx=(0, 26), pady=(14, 0))
+
+        self.pair_card = RoundedCard(
+            left_col, bg=self.BG, fill=self.CARD, radius=14, padx=26, pady=24)
+        self.pair_card.pack(fill="x")
+        pc = self.pair_card.inner
+
+        tk.Label(pc, text="Pairing code", font=(FONT_DISPLAY, 13, "bold"),
+                 bg=self.CARD, fg=self.TEXT, anchor="w").pack(anchor="w")
+
+        self.code_label = SpacingCodeDisplay(
+            pc, code=STATE.cfg["pairing_code"], bg=self.CARD,
+            fg=THEME["accent"], font=(FONT_DISPLAY, 38, "bold"),
+            tracking=14, height=68)
+        self.code_label.pack(fill="x", pady=(10, 14))
+
+        cbtn_row = tk.Frame(pc, bg=self.CARD)
+        cbtn_row.pack(fill="x", pady=(0, 18))
+        cbtn_row.columnconfigure(0, weight=1, uniform="cb")
+        cbtn_row.columnconfigure(1, weight=1, uniform="cb")
+        self.copy_code_btn = RoundedButton(
+            cbtn_row, text="Copy code", command=self._copy_code,
+            bg=self.CARD, fill=THEME["secondary"],
+            hover_fill=THEME["secondary_hover"],
+            press_fill=THEME["secondary_press"],
+            fg=self.TEXT, font=(FONT_BODY, 10, "bold"),
+            radius=9, height=44, padx=16)
+        self.copy_code_btn.grid(row=0, column=0, sticky="ew", padx=(0, 8))
+        self.regen_btn = RoundedButton(
+            cbtn_row, text="Regenerate", command=self._regen,
+            bg=self.CARD, fill=THEME["secondary"],
+            hover_fill=THEME["secondary_hover"],
+            press_fill=THEME["secondary_press"],
+            fg=self.TEXT, font=(FONT_BODY, 10, "bold"),
+            radius=9, height=44, padx=16)
+        self.regen_btn.grid(row=0, column=1, sticky="ew", padx=(8, 0))
+
+        tk.Frame(pc, bg=THEME["border"], height=1).pack(fill="x", pady=(0, 16))
+
+        self.addr_label = tk.Label(
+            pc, text="", font=(FONT_MONO, 11), bg=self.CARD, fg=self.TEXT,
+            justify="left", anchor="w")
+        self.addr_label.pack(fill="x", pady=(0, 16))
+
+        self.copy_connect_btn = RoundedButton(
+            pc, text="Copy connect info", command=self._copy_connect_info,
+            bg=self.CARD, fill=THEME["secondary"],
+            hover_fill=THEME["secondary_hover"],
+            press_fill=THEME["secondary_press"],
+            fg=self.TEXT, font=(FONT_BODY, 10, "bold"),
+            radius=9, height=46, padx=18)
+        self.copy_connect_btn.pack(fill="x", pady=(0, 16))
+
+        self.connect_note = tk.Label(
+            pc, bg=self.CARD, fg=self.MUTED, font=(FONT_BODY, 9),
+            anchor="w", justify="left", wraplength=380,
+            text="This app can't dial the AI. The AI connects to this PC "
+                 "using an address above and the pairing code.")
+        self.connect_note.pack(fill="x")
+        pc.bind("<Configure>", lambda e: self.connect_note.configure(
+            wraplength=max(200, e.width - 4)))
+
+        # RIGHT COLUMN: Permissions
+        right_col = tk.Frame(self.main_grid, bg=self.BG)
+        right_col.grid(row=0, column=1, sticky="new")
+
+        tk.Label(right_col, text="Permissions",
+                 font=(FONT_DISPLAY, 13, "bold"), bg=self.BG, fg=self.TEXT,
+                 anchor="w").pack(anchor="w", pady=(0, 8))
+
+        perm_map = {k: (lbl, desc) for k, lbl, desc in PERM_LABELS}
+        for key, lbl, desc in [
+            ("files", *perm_map["files"]),
+            ("apps", *perm_map["apps"]),
+            ("device", *perm_map["device"]),
+            ("shell", *perm_map["shell"]),
+        ]:
+            self._build_perm_row(
+                right_col, key, lbl, desc, bg=self.BG,
+                title_fg=THEME["danger_text"] if key == "shell" else self.TEXT)
+            if key != "shell":
+                tk.Frame(right_col, bg=THEME["border"], height=1).pack(fill="x")
+
+        # Sky-blue outlined rounded box: Screen share with AI agent
+        self.share_card = RoundedCard(
+            right_col, bg=self.BG, fill=self.BG,
+            outline=THEME["accent"], border_width=2,
+            radius=14, padx=20, pady=16)
+        self.share_card.pack(fill="x", pady=(10, 10))
+        sc = self.share_card.inner
+
+        tk.Label(sc, text="Screen share with AI agent",
+                 font=(FONT_DISPLAY, 11, "bold"), bg=self.BG, fg=self.TEXT,
+                 anchor="w").pack(anchor="w", pady=(0, 6))
+
+        self._build_perm_row(sc, "screen_sharing", *perm_map["screen_sharing"],
+                             bg=self.BG)
+        tk.Frame(sc, bg=THEME["border"], height=1).pack(fill="x")
+        self._build_perm_row(sc, "screen_control", *perm_map["screen_control"],
+                             bg=self.BG)
+
+        pause_row = tk.Frame(sc, bg=self.BG)
+        pause_row.pack(fill="x", pady=(8, 2))
         self.pause_label = tk.Label(
-            prow, text="Screen sharing: not paused", bg=self.BG,
-            fg=self.MUTED, font=("Segoe UI", 9, "bold"))
-        self.pause_label.pack(side="left", padx=4)
-        krow = tk.Frame(self, bg=self.BG)
-        krow.pack(pady=2)
-        tk.Button(krow, text="KILL SWITCH - Close App Completely",
-                  width=38, bg="#4a0000", fg="white", relief="flat",
-                  font=("Segoe UI", 10, "bold"), pady=5,
-                  command=lambda: killswitch("dashboard button")).pack(
-                      side="left", padx=4)
-        tk.Label(krow, text="Shortcut: Ctrl+Alt+Shift+K (works anywhere)",
-                 bg=self.BG, fg=self.MUTED,
-                 font=("Segoe UI", 9, "bold")).pack(side="left", padx=4)
+            pause_row, text="Screen sharing: not paused", bg=self.BG,
+            fg=self.MUTED, font=(FONT_BODY, 10), anchor="w", justify="left",
+            wraplength=300)
+        self.pause_label.pack(side="left", fill="x", expand=True, padx=(0, 12))
+        self.pause_btn = RoundedButton(
+            pause_row, text="Pause screen share",
+            command=self._toggle_pause,
+            bg=self.BG, fill=THEME["secondary"],
+            hover_fill=THEME["secondary_hover"],
+            press_fill=THEME["secondary_press"],
+            fg=self.TEXT,
+            disabled_fill=THEME["disabled_bg"],
+            disabled_fg=THEME["disabled_fg"],
+            font=(FONT_BODY, 10, "bold"),
+            radius=9, height=44, min_width=184, padx=20,
+            state="disabled")
+        self.pause_btn.pack(side="right")
 
-        # permissions
-        pf = tk.LabelFrame(self, text="Permissions (server-enforced)",
-                           bg=self.CARD, fg=self.TEXT, font=("Segoe UI", 10, "bold"), bd=0, relief="flat")
-        pf.pack(fill="x", padx=12, pady=8)
-        for key, label, desc in PERM_LABELS:
-            var = tk.BooleanVar(value=STATE.perm(key))
-            self.perm_vars[key] = var
-            rowf = tk.Frame(pf, bg=self.BG)
-            rowf.pack(fill="x", padx=8, pady=2)
-            tk.Checkbutton(
-                rowf, text="%s — %s" % (label, desc), variable=var,
-                bg=self.BG, fg=self.TEXT, selectcolor="#0369a1",
-                activebackground=self.BG, activeforeground=self.TEXT,
-                font=("Segoe UI", 9), anchor="w", wraplength=560,
-                justify="left",
-                command=lambda k=key: self._perm_changed(k)).pack(
-                    anchor="w", padx=6, pady=3)
+        # Remote power row below screen-share box
+        self._build_perm_row(right_col, "power", *perm_map["power"], bg=self.BG)
 
-        tk.Label(self, text="Approved folder: %s" % STATE.cfg["approved_folder"],
-                 font=("Segoe UI", 8), bg=self.BG, fg=self.MUTED).pack(
-                     anchor="w", padx=14)
+        self.folder_label = tk.Label(
+            right_col,
+            text="Approved folder: %s" % STATE.cfg["approved_folder"],
+            font=(FONT_BODY, 9), bg=self.BG, fg=self.MUTED,
+            anchor="w", justify="left", wraplength=520)
+        self.folder_label.pack(anchor="w", fill="x", pady=(10, 0))
+        right_col.bind("<Configure>", lambda e: self.folder_label.configure(
+            wraplength=max(260, e.width - 8)))
+
+        # --- BELOW THE FOLD (reachable by scrolling) ---
+        extras = tk.Frame(self.content, bg=self.BG, padx=32)
+        extras.pack(fill="x", pady=(4, 24))
+        tk.Frame(extras, bg=THEME["border"], height=1).pack(fill="x", pady=(4, 20))
+
+        # Start with Windows + bridge auto-on
+        auto_card = RoundedCard(extras, bg=self.BG, fill=self.CARD,
+                                radius=12, padx=22, pady=14)
+        auto_card.pack(fill="x", pady=(0, 14))
+        ar = auto_card.inner
+        aleft = tk.Frame(ar, bg=self.CARD)
+        aleft.pack(side="left", fill="x", expand=True, padx=(0, 16))
+        tk.Label(aleft, text="Start with Windows + bridge auto-on",
+                 font=(FONT_BODY, 10, "bold"), bg=self.CARD, fg=self.TEXT,
+                 anchor="w").pack(anchor="w")
+        tk.Label(aleft, text="Reach or control this PC remotely after reboot.",
+                 font=(FONT_BODY, 9), bg=self.CARD, fg=self.MUTED,
+                 anchor="w").pack(anchor="w", pady=(2, 0))
         self.autostart_var = tk.BooleanVar(
             value=bool(STATE.cfg.get("autostart_bridge", True)))
-        tk.Checkbutton(
-            self, variable=self.autostart_var, bg=self.BG, fg=self.TEXT,
-            selectcolor="#0369a1", activebackground=self.BG,
-            activeforeground=self.TEXT, font=("Segoe UI", 9),
-            command=self._autostart_changed,
-            text="Start with Windows + bridge auto-on (reach/control this PC "
-                 "remotely)").pack(anchor="w", padx=14)
+        self.autostart_pill = TogglePill(
+            ar, value=self.autostart_var.get(),
+            command=self._autostart_pill_clicked, bg=self.CARD)
+        self.autostart_pill.pack(side="right")
 
-        # voice card
-        vf = tk.LabelFrame(self, text="Voice control (mic)",
-                           bg=self.CARD, fg=self.TEXT, font=("Segoe UI", 10, "bold"), bd=0, relief="flat")
-        vf.pack(fill="x", padx=12, pady=8)
-        self.voice_label = tk.Label(
-            vf, text="Voice status: not checked yet - press Test voice.",
-            bg=self.CARD, fg="#7dd3fc", font=("Segoe UI", 9), anchor="w",
-            justify="left", wraplength=540)
-        self.voice_label.pack(fill="x", padx=10, pady=4)
-        _vrow = tk.Frame(vf, bg=self.CARD)
-        _vrow.pack(anchor="w", padx=10, pady=(0, 4))
-        tk.Button(_vrow, text="Test voice", command=self._test_voice,
-                  relief="flat", bg="#1e3a5f", fg="#e2e8f0", padx=10).pack(side="left")
-        tk.Button(_vrow, text="Show bar/border",
-                  command=self._show_overlays_test,
-                  relief="flat", bg="#78350f", fg="#fde68a", padx=10).pack(
-                      side="left", padx=6)
-        tk.Label(vf, bg=self.CARD, fg=self.MUTED, font=("Segoe UI", 8),
-                 anchor="w", justify="left", padx=10, pady=2,
-                 text="Press the mic on the bar (push-to-talk; press again to "
-                      "cancel). Local commands, no key needed: open <app>, "
-                      "type <text>, press enter/escape, screenshot, stop.").pack(
-                          fill="x")
-
-        # Gemini key (bar chat)
-        gf = tk.LabelFrame(self, text="Control-bar chat (optional, free Gemini key)",
-                           bg=self.CARD, fg=self.TEXT, font=("Segoe UI", 10, "bold"), bd=0, relief="flat")
-        gf.pack(fill="x", padx=12, pady=8)
-        self.key_entry = tk.Entry(gf, show="*", width=44, bg="#020617",
-                                  fg=self.TEXT, insertbackground=self.TEXT,
-                                  relief="flat")
-        self.key_entry.insert(0, STATE.cfg.get("gemini_api_key", ""))
-        self.key_entry.pack(side="left", padx=8, pady=6)
-        tk.Button(gf, text="Save key", command=self._save_key, relief="flat",
-                  bg="#1e3a5f", fg="#e2e8f0", padx=8).pack(side="left")
-        tk.Button(gf, text="Get free key", relief="flat", bg="#1e3a5f",
-                  fg="#e2e8f0", padx=8,
-                  command=lambda: webbrowser.open("https://aistudio.google.com/apikey")
-                  ).pack(side="left", padx=6)
-
-        # activity log
-        tk.Label(self, text="Activity log", bg=self.BG, fg=self.TEXT,
-                 font=("Segoe UI", 10, "bold")).pack(anchor="w", padx=14)
-        self.log_box = scrolledtext.ScrolledText(
-            self, height=12, wrap="word", font=("Consolas", 8),
-            state="disabled", bg="#020617", fg="#a5f3fc",
-            insertbackground="#a5f3fc")
-        self.log_box.pack(fill="both", expand=True, padx=12, pady=(0, 10))
+        # Activity log card
+        log_card = RoundedCard(extras, bg=self.BG, fill=self.CARD,
+                               radius=12, padx=22, pady=18)
+        log_card.pack(fill="x")
+        lc = log_card.inner
+        tk.Label(lc, text="Activity log", font=(FONT_DISPLAY, 12, "bold"),
+                 bg=self.CARD, fg=self.TEXT, anchor="w").pack(anchor="w", pady=(0, 8))
+        log_wrap = tk.Frame(
+            lc, bg=THEME["input_bg"],
+            highlightbackground=THEME["border"], highlightthickness=1, bd=0)
+        log_wrap.pack(fill="both", expand=True)
+        self.log_box = tk.Text(
+            log_wrap, height=12, wrap="word", font=(FONT_MONO, 9),
+            state="disabled", bg=THEME["input_bg"], fg="#e4e4e7",
+            insertbackground="#e4e4e7", relief="flat", bd=0,
+            highlightthickness=0)
+        if self._use_ttk_scroll:
+            self.log_scroll = self._ttk.Scrollbar(
+                log_wrap, orient="vertical", command=self.log_box.yview,
+                style="Dark.Vertical.TScrollbar")
+        else:
+            self.log_scroll = tk.Scrollbar(
+                log_wrap, orient="vertical", command=self.log_box.yview,
+                bg="#2b2f38", troughcolor="#17191e", activebackground="#3a3f4a",
+                highlightthickness=0, bd=0, relief="flat")
+        self.log_box.configure(yscrollcommand=self.log_scroll.set)
+        self.log_scroll.pack(side="right", fill="y")
+        self.log_box.pack(side="left", fill="both", expand=True)
 
         self.border = RainbowBorder(self)
         self.bar = ControlBar(self, self)
@@ -2522,34 +2861,81 @@ class Dashboard(tk.Tk if tk else object):
             STATE.log("Bridge auto-started." if ok
                       else "Bridge auto-start failed: " + msg)
         self.sync_from_state()
+        self._fit_initial_window(header, danger_wrap)
         self.after(200, self._pump_log)
         STATE.log("Agent opened (v%s). Pairing code ready%s."
                   % (VERSION, "" if STATE.server else "; press Start Bridge"))
         if not IS_WINDOWS:
             STATE.log("WARNING: not running on Windows — control tools disabled.")
-        # background voice check so status is ready before first mic press
-        threading.Thread(target=self._voice_check_bg, daemon=True).start()
+
+    def _build_perm_row(self, parent, key, label, desc, bg=None, title_fg=None):
+        bg = bg or self.BG
+        title_fg = title_fg or self.TEXT
+        row = tk.Frame(parent, bg=bg, pady=10)
+        row.pack(fill="x")
+        left = tk.Frame(row, bg=bg)
+        left.pack(side="left", fill="x", expand=True, padx=(0, 14))
+        tk.Label(left, text=label, font=(FONT_BODY, 11, "bold"),
+                 bg=bg, fg=title_fg, anchor="w").pack(anchor="w")
+        dlbl = tk.Label(left, text=desc, font=(FONT_BODY, 9),
+                        bg=bg, fg=self.MUTED, anchor="w", justify="left",
+                        wraplength=440)
+        dlbl.pack(anchor="w", fill="x", pady=(2, 0))
+        left.bind("<Configure>", lambda e, l=dlbl: l.configure(
+            wraplength=max(180, e.width - 4)))
+        var = tk.BooleanVar(value=STATE.perm(key))
+        self.perm_vars[key] = var
+        pill = TogglePill(
+            row, value=STATE.perm(key),
+            command=lambda k=key: self._perm_pill_clicked(k), bg=bg)
+        pill.pack(side="right", anchor="center")
+        self.perm_pills[key] = pill
+        return row
+
+    def _fit_initial_window(self, header, danger_wrap):
+        """Size window tightly to header + main two-column area + danger bar,
+        clamped to the desktop work area so nothing is clipped at 125% DPI."""
+        self.update_idletasks()
+        ww, wh = _work_area()
+        target_w = min(1160, max(900, ww - 60))
+        self.geometry("%dx%d" % (target_w, 720))
+        self.update_idletasks()
+        self.pair_card.refresh()
+        self.share_card.refresh()
+        self.update_idletasks()
+        header_h = header.winfo_reqheight()
+        danger_h = danger_wrap.winfo_reqheight()
+        main_h = self.main_grid.winfo_reqheight() + 26
+        target_h = min(wh - 48, header_h + main_h + danger_h + 4)
+        x = max(0, (ww - target_w) // 2)
+        y = max(0, (wh - target_h) // 2)
+        self.geometry("%dx%d+%d+%d" % (target_w, target_h, x, y))
+        self.update_idletasks()
+
+    # -- scrolling -------------------------------------------------------
+    def _on_content_configure(self, _e=None):
+        self.scroll_canvas.configure(scrollregion=self.scroll_canvas.bbox("all"))
+
+    def _on_canvas_configure(self, e):
+        self.scroll_canvas.itemconfigure(self._content_win, width=e.width)
+
+    def _on_mousewheel(self, e):
+        try:
+            w = e.widget
+            if isinstance(w, tk.Text):
+                return
+            self.scroll_canvas.yview_scroll(int(-1 * (e.delta / 120)), "units")
+        except Exception:
+            pass
 
     # -- helpers ---------------------------------------------------------
     def after(self, ms, func):
         return super().after(ms, func)
 
-    def _voice_check_bg(self):
-        status = voice_status()
-        self.after(0, lambda: self.voice_label.configure(
-            text="Voice status: " + status["message"],
-            fg="#4ade80" if status["available"] else "#f87171"))
-
-    def _test_voice(self):
-        self.voice_label.configure(text="Voice status: checking...",
-                                   fg="#7dd3fc")
-
-        def work():
-            status = voice_status(refresh=True)
-            self.after(0, lambda: self.voice_label.configure(
-                text="Voice status: " + status["message"],
-                fg="#4ade80" if status["available"] else "#f87171"))
-        threading.Thread(target=work, daemon=True).start()
+    def show_dashboard(self):
+        self.deiconify()
+        self.lift()
+        self.focus_force()
 
     def _pump_log(self):
         try:
@@ -2581,15 +2967,6 @@ class Dashboard(tk.Tk if tk else object):
         self.update()
         STATE.log("Connect info copied to clipboard.")
 
-    def _save_key(self):
-        with STATE.lock:
-            STATE.cfg["gemini_api_key"] = self.key_entry.get().strip()
-            save_config(STATE.cfg)
-        STATE.log("Gemini API key saved locally (never logged).")
-        self.bar._chat_print("Key saved. You can chat here now.")
-        messagebox.showinfo(APP_NAME, "Key saved. Control bar chat is ready "
-                                      "when Screen Control/Sharing is ON.")
-
     def _toggle_server(self):
         if STATE.server:
             stop_server()
@@ -2600,10 +2977,17 @@ class Dashboard(tk.Tk if tk else object):
         self.sync_from_state()
 
     def _toggle_pause(self):
+        if not STATE.perm("screen_sharing") and not STATE.sharing_paused:
+            return
         set_sharing_paused(not STATE.sharing_paused, source="dashboard button")
+
+    def _autostart_pill_clicked(self):
+        self.autostart_var.set(not self.autostart_var.get())
+        self._autostart_changed()
 
     def _autostart_changed(self):
         value = bool(self.autostart_var.get())
+        self.autostart_pill.set_value(value)
         with STATE.lock:
             STATE.cfg["autostart_bridge"] = value
             save_config(STATE.cfg)
@@ -2611,22 +2995,122 @@ class Dashboard(tk.Tk if tk else object):
         STATE.log("Auto-start %s (%s)." % ("ON" if value else "OFF",
                                           "ok" if ok else msg))
 
+    def _perm_pill_clicked(self, key):
+        current = STATE.perm(key)
+        if key == "power" and not current:
+            # NEVER enable Remote power before user explicitly confirms.
+            self._confirm_remote_power()
+            return
+        self.perm_vars[key].set(not current)
+        self._perm_changed(key)
+
+    def _confirm_remote_power(self):
+        """Modal warning popup centred on the dashboard before enabling Remote power."""
+        if self._power_dialog is not None and self._power_dialog.winfo_exists():
+            self._power_dialog.lift()
+            return
+        dlg = tk.Toplevel(self)
+        self._power_dialog = dlg
+        dlg.title("Remote power warning")
+        _apply_window_icon(dlg)
+        dlg.configure(bg=self.BG)
+        dlg.resizable(False, False)
+        dlg.transient(self)
+
+        card = RoundedCard(dlg, bg=self.BG, fill=self.CARD,
+                           outline=THEME["danger_outline"], border_width=1,
+                           radius=14, padx=26, pady=22)
+        card.pack(padx=16, pady=16, fill="both", expand=True)
+        ci = card.inner
+
+        tk.Label(
+            ci, text="Remote power is not needed for normal use",
+            font=(FONT_DISPLAY, 13, "bold"), bg=self.CARD,
+            fg=THEME["danger_text"], anchor="w", justify="left",
+            wraplength=420).pack(anchor="w", pady=(0, 10))
+        tk.Label(
+            ci,
+            text="There is no need to enable this feature. It lets the "
+                 "connected AI shut down this PC, or cancel a shutdown. "
+                 "Most users never need this — keep it Off unless you "
+                 "specifically want remote shutdown.",
+            font=(FONT_BODY, 10), bg=self.CARD, fg=self.TEXT,
+            anchor="w", justify="left", wraplength=420).pack(anchor="w", pady=(0, 20))
+
+        brow = tk.Frame(ci, bg=self.CARD)
+        brow.pack(fill="x")
+
+        def close_keep_off():
+            try:
+                dlg.grab_release()
+            except Exception:
+                pass
+            dlg.destroy()
+            self._power_dialog = None
+            self.sync_from_state()
+
+        def enable_anyway():
+            try:
+                dlg.grab_release()
+            except Exception:
+                pass
+            dlg.destroy()
+            self._power_dialog = None
+            self.perm_vars["power"].set(True)
+            self._perm_changed("power")
+
+        keep_btn = RoundedButton(
+            brow, text="Keep Off", command=close_keep_off,
+            bg=self.CARD, fill=THEME["accent"],
+            hover_fill=THEME["accent_hover"], press_fill=THEME["accent_press"],
+            fg=THEME["accent_ink"], font=(FONT_BODY, 10, "bold"),
+            radius=9, height=42, min_width=130, padx=20)
+        keep_btn.pack(side="right", padx=(10, 0))
+
+        enable_btn = RoundedButton(
+            brow, text="Enable anyway", command=enable_anyway,
+            bg=self.CARD, fill=THEME["danger_bg"],
+            hover_fill=THEME["danger_outline_hover"],
+            press_fill=THEME["danger_outline_press"],
+            fg=THEME["danger_outline_fg"],
+            outline=THEME["danger_outline"], outline_width=1,
+            font=(FONT_BODY, 10, "bold"),
+            radius=9, height=42, min_width=150, padx=20)
+        enable_btn.pack(side="right")
+
+        dlg.bind("<Escape>", lambda _e: close_keep_off())
+        dlg.bind("<Return>", lambda _e: close_keep_off())
+        dlg.protocol("WM_DELETE_WINDOW", close_keep_off)
+
+        # Centre popup on the dashboard (clamped to work area)
+        dlg.update_idletasks()
+        card.refresh()
+        dlg.update_idletasks()
+        dw = max(532, ci.winfo_reqwidth() + 52 + 32)
+        dh = max(280, ci.winfo_reqheight() + 44 + 32)
+        ww, wh = _work_area()
+        dx = self.winfo_rootx() + (self.winfo_width() - dw) // 2
+        dy = self.winfo_rooty() + (self.winfo_height() - dh) // 2
+        dx = max(10, min(dx, ww - dw - 10))
+        dy = max(10, min(dy, wh - dh - 10))
+        dlg.geometry("%dx%d+%d+%d" % (dw, dh, dx, dy))
+        dlg.grab_set()
+        keep_btn.focus_set()
+
     def _perm_changed(self, key):
         value = self.perm_vars[key].get()
         STATE.set_perm(key, value)
         STATE.log("Permission %s -> %s" % (key, "ON" if value else "OFF"))
-        if key == "screen_sharing" and value:
-            start_sharing_if_needed()
-        self.refresh_overlays()
+        if key == "screen_sharing":
+            if value:
+                start_sharing_if_needed()
+            elif STATE.sharing_paused:
+                STATE.sharing_paused = False
+        self.sync_from_state()
 
     def set_border_visible(self, visible):
         # called from server threads during screenshot capture
         self.after(0, lambda: self.border.set_visible(visible))
-
-    def _show_overlays_test(self):
-        STATE.log("Manual overlay test: forcing bar + border visible")
-        self.border.set_visible(True, force=True)
-        self.bar.set_visible(True, force=True)
 
     def refresh_overlays(self):
         active = STATE.perm("screen_control") or STATE.perm("screen_sharing")
@@ -2634,32 +3118,65 @@ class Dashboard(tk.Tk if tk else object):
                                self.bar.set_visible(active)))
 
     def sync_from_state(self):
-        self.code_label.configure(text=STATE.cfg["pairing_code"])
+        self.code_label.set_code(STATE.cfg["pairing_code"])
         for key, var in self.perm_vars.items():
-            var.set(STATE.perm(key))
+            val = STATE.perm(key)
+            var.set(val)
+            if key in self.perm_pills:
+                self.perm_pills[key].set_value(val)
+        if hasattr(self, "autostart_pill"):
+            self.autostart_var.set(bool(STATE.cfg.get("autostart_bridge", True)))
+            self.autostart_pill.set_value(self.autostart_var.get())
         ips = local_ips()
         self.addr_label.configure(
             text="\n".join("http://%s:%d" % (ip, STATE.cfg["port"])
                            for ip in ips) or "no LAN/Tailscale IP found")
+        if hasattr(self, "pair_card"):
+            self.after_idle(self.pair_card.refresh)
+        if hasattr(self, "share_card"):
+            self.after_idle(self.share_card.refresh)
+        sharing_on = STATE.perm("screen_sharing")
         if STATE.sharing_paused:
-            self.pause_btn.configure(text="Resume Screen Share", bg="#2e7d32")
+            self.pause_btn.set_config(
+                text="Resume screen share", state="normal",
+                fill=THEME["accent"], hover_fill=THEME["accent_hover"],
+                press_fill=THEME["accent_press"], fg=THEME["accent_ink"])
             self.pause_label.configure(
-                text="PAUSED - AI cannot see the screen (control still works)",
-                fg="#b00020")
-            if not self.bar.listening:
-                self.bar._set_status("PAUSED - screen hidden")
+                text="PAUSED — AI cannot see the screen",
+                fg=THEME["danger_text"], font=(FONT_BODY, 10, "bold"))
+            self.bar._set_status("PAUSED — screen hidden")
+        elif sharing_on:
+            self.pause_btn.set_config(
+                text="Pause screen share", state="normal",
+                fill=THEME["secondary"], hover_fill=THEME["secondary_hover"],
+                press_fill=THEME["secondary_press"], fg=self.TEXT)
+            self.pause_label.configure(
+                text="Screen sharing: not paused",
+                fg=self.MUTED, font=(FONT_BODY, 10))
+            if self.bar.status_text.startswith("PAUSED"):
+                self.bar._set_status("Control computer")
         else:
-            self.pause_btn.configure(text="Pause Screen Share", bg="#ef6c00")
-            self.pause_label.configure(text="Screen sharing: not paused",
-                                       fg=self.MUTED)
-            if not self.bar.listening and self.bar.status_text.startswith("PAUSED"):
+            self.pause_btn.set_config(
+                text="Pause screen share", state="disabled",
+                fill=THEME["secondary"], fg=self.TEXT)
+            self.pause_label.configure(
+                text="Screen sharing: not paused",
+                fg=self.MUTED, font=(FONT_BODY, 10))
+            if self.bar.status_text.startswith("PAUSED"):
                 self.bar._set_status("Control computer")
         if STATE.server:
-            self.status.configure(text="● AI bridge active", fg="#69f0ae")
-            self.start_btn.configure(text="Stop Bridge")
+            self.status.configure(text="● Bridge active", fg=THEME["ok"])
+            self.start_btn.set_config(
+                text="Stop Bridge",
+                fill=THEME["secondary"], hover_fill=THEME["secondary_hover"],
+                press_fill=THEME["secondary_press"], fg=self.TEXT)
         else:
-            self.status.configure(text="● Bridge stopped", fg="#ff8a80")
-            self.start_btn.configure(text="Start Bridge")
+            self.status.configure(text="● Bridge stopped", fg=THEME["danger_text"])
+            self.start_btn.set_config(
+                text="Start Bridge",
+                fill=THEME["accent"], hover_fill=THEME["accent_hover"],
+                press_fill=THEME["accent_press"], fg=THEME["accent_ink"])
+        self.bar.sync_panel()
         self.refresh_overlays()
 
 
