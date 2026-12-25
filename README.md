@@ -84,8 +84,9 @@ control my PC with my permission. Please set this up with me:
 2. If Tailscale is not installed, guide me to install it from
    tailscale.com/download and create a free account, one step at a
    time. Wait for me to confirm each step before moving on.
-3. Guide me to download Muse Connect (green Code button, Download
-   ZIP), extract it, and start desktop/run_agent.bat.
+3. Guide me to download MuseConnect.exe from the latest GitHub
+   release (github.com/sushilbyte7/muse-connect/releases/latest)
+   and start it.
 4. Tell me to click Start Bridge in the dashboard and turn Screen
    Sharing and Screen Control On only when I am ready.
 5. Then ask me for the connect info (dashboard button: Copy connect
@@ -135,8 +136,8 @@ code, and only for the permissions you have turned On.
 
 | Way | What you get | What you need |
 |---|---|---|
-| **ZIP from GitHub** (recommended) | The full app folder. Extract and double-click `desktop/run_agent.bat`. | Python 3.10 or newer |
-| **Build your own `.exe`** | One single-file app, no Python needed to run it afterwards. Run `desktop/build_exe.bat` once to build it. | Python 3.10 or newer, for building only |
+| **Download the `.exe`** (recommended) | One ready-to-run app file from the [latest release](https://github.com/sushilbyte7/muse-connect/releases/latest). Download `MuseConnect.exe` and double-click it. | Nothing — no Python, no install |
+| **ZIP from GitHub** | The full app folder. Extract and double-click `desktop/run_agent.bat`. | Python 3.10 or newer |
 
 There is no installer and no paid version. Everything is free and
 open source under the [MIT license](LICENSE).
@@ -163,14 +164,13 @@ assistant, so nobody else on the internet can reach your PC.
 
 ## Step 2 — Download Muse Connect
 
-1. On this GitHub page, click the green **Code** button, then
-   **Download ZIP**.
-2. Right-click the downloaded ZIP and choose **Extract All**.
-3. Open the extracted folder, then open the **`desktop`** folder inside it.
+1. Go to the [latest release](https://github.com/sushilbyte7/muse-connect/releases/latest)
+   and download **`MuseConnect.exe`** from the Assets list.
+2. That is the whole app — one file, nothing to install.
 
 ## Step 3 — Start the app
 
-1. Double-click **`run_agent.bat`**.
+1. Double-click **`MuseConnect.exe`**.
 2. If Windows shows a blue "Windows protected your PC" box, click
    **More info**, then **Run anyway**. (This happens because the app is
    not code-signed yet.)
