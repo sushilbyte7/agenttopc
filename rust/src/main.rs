@@ -1,0 +1,105 @@
+#![windows_subsystem = "windows"]
+
+mod border;
+mod config;
+mod server;
+mod state;
+mod tools;
+mod ui;
+mod win32;
+
+use config::{APP_ID, APP_NAME, VERSION};
+use state::AppState;
+use std::sync::atomic::Ordering;
+use std::sync::Arc;
+use std::thread;
+use win32::wide;
+use windows_sys::Win32::UI::HiDpi::{
+    SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+};
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+    RegisterHotKey, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT,
+};
+use windows_sys::Win32::UI::Shell::SetCurrentProcessExplicitAppUserModelID;
+use windows_sys::Win32::UI::WindowsAndMessaging::{
+    DispatchMessageW, GetMessageW, TranslateMessage, MSG, WM_HOTKEY,
+};
+
+fn spawn_killswitch_hotkey(state: Arc<AppState>) {
+    thread::spawn(move || unsafe {
+        const VK_K: u32 = 0x4B;
+        if RegisterHotKey(
+            std::ptr::null_mut(),
+            1,
+            MOD_CONTROL | MOD_ALT | MOD_NOREPEAT,
+            VK_K,
+        ) == 0
+        {
+            state.log("Kill switch hotkey Ctrl+Alt+K could not be registered.");
+            return;
+        }
+        state.log("Kill switch hotkey active: Ctrl+Alt+K closes the app completely.");
+        let mut msg: MSG = std::mem::zeroed();
+        while GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {
+            if msg.message == WM_HOTKEY {
+                state.quitting.store(true, Ordering::SeqCst);
+                state.sharing_paused.store(true, Ordering::SeqCst);
+                state.set_perm("screen_control", false);
+                state.set_perm("screen_sharing", false);
+                server::stop_server(&state);
+                state.log("KILL SWITCH (Ctrl+Alt+K): exiting completely.");
+                let hwnd = *state.ui_hwnd.lock().unwrap();
+                if hwnd != 0 {
+                    windows_sys::Win32::UI::WindowsAndMessaging::DestroyWindow(hwnd as _);
+                }
+                let bh = *state.border_hwnd.lock().unwrap();
+                if bh != 0 {
+                    windows_sys::Win32::UI::WindowsAndMessaging::DestroyWindow(bh as _);
+                }
+                std::process::exit(0);
+            }
+        }
+    });
+}
+
+fn main() {
+    unsafe {
+        // Per-monitor V2 DPI awareness before creating any window
+        SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        // Explicit Windows AppUserModelID for taskbar icon grouping
+        let _ = SetCurrentProcessExplicitAppUserModelID(wide(APP_ID).as_ptr());
+    }
+
+    let state = AppState::new();
+    let _ = state.approved_folder();
+    state.log(format!("{} v{} (Rust) started.", APP_NAME, VERSION));
+
+    // Cache local/Tailscale IPs immediately on startup (never spawn ipconfig in WM_PAINT)
+    *state.cached_ips.lock().unwrap() = win32::local_ips();
+
+    // Start HTTP bridge server FIRST (so bridge is always reachable)
+    match server::start_server(state.clone()) {
+        Ok(msg) => state.log(format!("Bridge ready: {}", msg)),
+        Err(e) => state.log(format!("Bridge start failed: {}", e)),
+    }
+
+    // Start background capture worker (idle until screen_sharing is ON)
+    server::start_capture_thread(state.clone());
+
+    // Register global Ctrl+Alt+K kill switch hotkey
+    spawn_killswitch_hotkey(state.clone());
+
+    // Create screen border overlay + dashboard glass window
+    let _border = border::create_border_window(state.clone());
+    let _dash = ui::create_dashboard_window(state.clone());
+    state.log("Dashboard window ready.");
+
+    // Win32 message loop
+    unsafe {
+        let mut msg: MSG = std::mem::zeroed();
+        while GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    }
+}

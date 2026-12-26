@@ -1,0 +1,413 @@
+use crate::config::VERSION;
+use crate::state::{AppState, CapturedFrame, PAUSED_ERROR};
+use crate::tools::{call_tool, tools_list, ToolError};
+use crate::win32;
+use serde_json::{json, Value};
+use std::io::{self, Read, Write};
+use std::sync::atomic::Ordering;
+use std::sync::Arc;
+use std::thread;
+use std::time::{Duration, Instant};
+use subtle::ConstantTimeEq;
+use tiny_http::{Header, Method, Request, Response, Server, StatusCode};
+
+enum AuthResult {
+    Ok,
+    Unauthorized,
+    RateLimited,
+}
+
+fn check_auth(state: &AppState, req: &Request, ip: &str) -> AuthResult {
+    {
+        let mut lim = state.auth_limiter.lock().unwrap();
+        if lim.is_blocked(ip) {
+            return AuthResult::RateLimited;
+        }
+    }
+    let token = req
+        .headers()
+        .iter()
+        .find(|h| h.field.equiv("X-Bridge-Token"))
+        .map(|h| h.value.as_str())
+        .unwrap_or("");
+    let expected = state.pairing_code();
+    let ok = token.as_bytes().ct_eq(expected.as_bytes()).unwrap_u8() == 1;
+    let mut lim = state.auth_limiter.lock().unwrap();
+    if ok {
+        lim.record_success(ip);
+        AuthResult::Ok
+    } else {
+        let just_blocked = lim.record_failure(ip);
+        drop(lim);
+        if just_blocked {
+            state.log(format!(
+                "Auth rate limit: {} blocked for 60s after 10 failed attempts.",
+                ip
+            ));
+        }
+        AuthResult::Unauthorized
+    }
+}
+
+fn respond_json(req: Request, code: u16, body: Value) {
+    let bytes = serde_json::to_vec(&body).unwrap_or_else(|_| b"{}".to_vec());
+    let header = Header::from_bytes("Content-Type", "application/json").unwrap();
+    let resp = Response::from_data(bytes)
+        .with_status_code(StatusCode(code))
+        .with_header(header);
+    let _ = req.respond(resp);
+}
+
+fn handle_request(state: Arc<AppState>, mut req: Request) {
+    let ip = req
+        .remote_addr()
+        .map(|a| a.ip().to_string())
+        .unwrap_or_else(|| "unknown".to_string());
+    let path = req.url().split('?').next().unwrap_or("/").to_string();
+    let method = req.method().clone();
+
+    if method == Method::Get && path == "/tools" {
+        match check_auth(&state, &req, &ip) {
+            AuthResult::Ok => {
+                respond_json(
+                    req,
+                    200,
+                    json!({
+                        "name": "universal-bridge-desktop",
+                        "version": VERSION,
+                        "tools": tools_list(),
+                    }),
+                );
+            }
+            AuthResult::Unauthorized => respond_json(
+                req,
+                401,
+                json!({ "error": "unauthorized: wrong or missing X-Bridge-Token" }),
+            ),
+            AuthResult::RateLimited => respond_json(
+                req,
+                429,
+                json!({ "error": "too many failed pairing-code attempts; try again in 60 seconds" }),
+            ),
+        }
+        return;
+    }
+
+    if method == Method::Get && path == "/stream" {
+        match check_auth(&state, &req, &ip) {
+            AuthResult::Ok => {}
+            AuthResult::Unauthorized => {
+                return respond_json(
+                    req,
+                    401,
+                    json!({ "error": "unauthorized: wrong or missing X-Bridge-Token" }),
+                );
+            }
+            AuthResult::RateLimited => {
+                return respond_json(
+                    req,
+                    429,
+                    json!({ "error": "too many failed pairing-code attempts; try again in 60 seconds" }),
+                );
+            }
+        }
+        if state.sharing_paused.load(Ordering::SeqCst) {
+            return respond_json(req, 403, json!({ "error": PAUSED_ERROR }));
+        }
+        if !state.perm("screen_sharing") {
+            return respond_json(
+                req,
+                403,
+                json!({ "error": "Screen Sharing is OFF in the agent dashboard" }),
+            );
+        }
+        stream_mjpeg(state, req, ip);
+        return;
+    }
+
+    if method == Method::Post && path == "/tools/call" {
+        match check_auth(&state, &req, &ip) {
+            AuthResult::Ok => {}
+            AuthResult::Unauthorized => {
+                state.log(format!("Rejected call: bad pairing code from {}", ip));
+                return respond_json(
+                    req,
+                    401,
+                    json!({ "error": "unauthorized: wrong or missing X-Bridge-Token" }),
+                );
+            }
+            AuthResult::RateLimited => {
+                return respond_json(
+                    req,
+                    429,
+                    json!({ "error": "too many failed pairing-code attempts; try again in 60 seconds" }),
+                );
+            }
+        }
+        let mut raw = Vec::new();
+        if let Err(e) = req.as_reader().take(4 * 1024 * 1024).read_to_end(&mut raw) {
+            return respond_json(req, 400, json!({ "error": format!("bad body: {}", e) }));
+        }
+        let payload: Value = if raw.is_empty() {
+            json!({})
+        } else {
+            match serde_json::from_slice(&raw) {
+                Ok(v) => v,
+                Err(e) => {
+                    return respond_json(req, 400, json!({ "error": format!("bad JSON: {}", e) }));
+                }
+            }
+        };
+        let name = payload
+            .get("name")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        let args = payload
+            .get("arguments")
+            .cloned()
+            .unwrap_or_else(|| json!({}));
+
+        let fc = state.frame_calls.load(Ordering::Relaxed);
+        if name != "screen.frame" || fc % 100 == 0 {
+            let preview: String = args.to_string().chars().take(160).collect();
+            state.log(format!("Tool call: {} {}", name, preview));
+        }
+
+        match call_tool(&state, &name, &args) {
+            Ok(result) => respond_json(req, 200, json!({ "tool": name, "result": result })),
+            Err(ToolError::Permission(msg)) => {
+                state.log(format!("403 {}: {}", name, msg));
+                respond_json(req, 403, json!({ "error": msg }))
+            }
+            Err(ToolError::BadRequest(msg)) => {
+                state.log(format!("Error {}: {}", name, msg));
+                respond_json(req, 500, json!({ "error": msg }))
+            }
+            Err(ToolError::Internal(msg)) => {
+                state.log(format!("Error {}: {}", name, msg));
+                respond_json(req, 500, json!({ "error": msg }))
+            }
+        }
+        return;
+    }
+
+    respond_json(req, 404, json!({ "error": "not found" }));
+}
+
+struct MjpegReader {
+    state: Arc<AppState>,
+    last_seq: u64,
+    pending: Vec<u8>,
+    pos: usize,
+    sent: u64,
+    ip: String,
+    finished: bool,
+}
+
+impl Read for MjpegReader {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if self.pos < self.pending.len() {
+            let n = (self.pending.len() - self.pos).min(buf.len());
+            buf[..n].copy_from_slice(&self.pending[self.pos..self.pos + n]);
+            self.pos += n;
+            return Ok(n);
+        }
+        if self.finished {
+            return Ok(0);
+        }
+        loop {
+            if !self.state.perm("screen_sharing")
+                || self.state.sharing_paused.load(Ordering::SeqCst)
+                || self.state.quitting.load(Ordering::SeqCst)
+                || !self.state.server_running.load(Ordering::SeqCst)
+            {
+                self.finished = true;
+                return Ok(0);
+            }
+            let guard = self.state.latest_frame.lock().unwrap();
+            let frame = if guard.frame.as_ref().map(|f| f.seq) == Some(self.last_seq)
+                || guard.frame.is_none()
+            {
+                let (g, _) = self
+                    .state
+                    .frame_cond
+                    .wait_timeout(guard, Duration::from_millis(1000))
+                    .unwrap();
+                g.frame.clone()
+            } else {
+                guard.frame.clone()
+            };
+            if let Some(f) = frame {
+                if f.seq != self.last_seq {
+                    self.last_seq = f.seq;
+                    self.sent += 1;
+                    let ctype = if f.format == "jpeg" {
+                        "image/jpeg"
+                    } else {
+                        "image/png"
+                    };
+                    self.pending.clear();
+                    let _ = write!(
+                        self.pending,
+                        "--frame\r\nContent-Type: {}\r\nContent-Length: {}\r\n\r\n",
+                        ctype,
+                        f.data.len()
+                    );
+                    self.pending.extend_from_slice(&f.data);
+                    self.pending.extend_from_slice(b"\r\n");
+                    self.pos = 0;
+                    let n = self.pending.len().min(buf.len());
+                    buf[..n].copy_from_slice(&self.pending[..n]);
+                    self.pos = n;
+                    return Ok(n);
+                }
+            }
+        }
+    }
+}
+
+impl Drop for MjpegReader {
+    fn drop(&mut self) {
+        self.state.log(format!(
+            "Stream client disconnected: {} ({} frames sent).",
+            self.ip, self.sent
+        ));
+    }
+}
+
+fn stream_mjpeg(state: Arc<AppState>, req: Request, ip: String) {
+    state.log(format!("Stream client connected: {}", ip));
+    let reader = MjpegReader {
+        state,
+        last_seq: 0,
+        pending: Vec::new(),
+        pos: 0,
+        sent: 0,
+        ip,
+        finished: false,
+    };
+    let h1 = Header::from_bytes(
+        "Content-Type",
+        "multipart/x-mixed-replace; boundary=frame",
+    )
+    .unwrap();
+    let h2 = Header::from_bytes("Cache-Control", "no-cache").unwrap();
+    let resp = Response::new(StatusCode(200), vec![h1, h2], reader, None, None);
+    let _ = req.respond(resp);
+}
+
+pub fn start_server(state: Arc<AppState>) -> Result<String, String> {
+    if state.server_running.load(Ordering::SeqCst) {
+        return Ok("already running".to_string());
+    }
+    let port = state.cfg.lock().unwrap().port;
+    let addr = format!("0.0.0.0:{}", port);
+    let server = Arc::new(Server::http(&addr).map_err(|e| e.to_string())?);
+    *state.server_handle.lock().unwrap() = Some(server.clone());
+    state.server_running.store(true, Ordering::SeqCst);
+    state.log(format!("Bridge server started on port {}.", port));
+    state.notify_ui(crate::state::WM_APP_REFRESH);
+
+    let st = state.clone();
+    thread::spawn(move || {
+        for req in server.incoming_requests() {
+            if !st.server_running.load(Ordering::SeqCst) {
+                break;
+            }
+            let s = st.clone();
+            thread::spawn(move || handle_request(s, req));
+        }
+        st.server_running.store(false, Ordering::SeqCst);
+        st.notify_ui(crate::state::WM_APP_REFRESH);
+    });
+    Ok(format!("running on port {}", port))
+}
+
+pub fn stop_server(state: &AppState) {
+    if state.server_running.swap(false, Ordering::SeqCst) {
+        if let Some(srv) = state.server_handle.lock().unwrap().take() {
+            srv.unblock();
+        }
+        state.clear_frame();
+        state.log("Bridge server stopped.");
+        state.notify_ui(crate::state::WM_APP_REFRESH);
+    }
+}
+
+pub fn start_capture_thread(state: Arc<AppState>) {
+    thread::spawn(move || {
+        let mut frames = 0u32;
+        let mut window_start = Instant::now();
+        let mut was_active = false;
+        while !state.quitting.load(Ordering::SeqCst) {
+            let sharing = state.perm("screen_sharing");
+            let paused = state.sharing_paused.load(Ordering::SeqCst);
+            if !sharing || paused {
+                if was_active {
+                    state.clear_frame();
+                    was_active = false;
+                }
+                frames = 0;
+                window_start = Instant::now();
+                thread::sleep(Duration::from_millis(200));
+                continue;
+            }
+            if !was_active {
+                was_active = true;
+                let mw = state.frame_width.load(Ordering::Relaxed);
+                let q = state.frame_quality.load(Ordering::Relaxed);
+                let fps = state.frame_fps_target.load(Ordering::Relaxed);
+                state.log(format!(
+                    "Screen sharing LIVE ({}px, q{}, target {} fps, in-memory only).",
+                    mw, q, fps
+                ));
+            }
+            let t0 = Instant::now();
+            let mw = state.frame_width.load(Ordering::Relaxed);
+            let q = state.frame_quality.load(Ordering::Relaxed) as u8;
+            let target_fps = state.frame_fps_target.load(Ordering::Relaxed).max(1);
+            match win32::capture_screen(mw, q, None) {
+                Ok((data, format, width, height)) => {
+                    // Re-check paused right after capture so paused never publishes a frame
+                    if state.sharing_paused.load(Ordering::SeqCst)
+                        || !state.perm("screen_sharing")
+                    {
+                        state.clear_frame();
+                        continue;
+                    }
+                    let mut slot = state.latest_frame.lock().unwrap();
+                    let seq = slot.next_seq;
+                    slot.next_seq += 1;
+                    slot.frame = Some(CapturedFrame {
+                        data: Arc::new(data),
+                        format,
+                        width,
+                        height,
+                        captured_at: Instant::now(),
+                        seq,
+                    });
+                    state.frame_cond.notify_all();
+                    frames += 1;
+                    let el = window_start.elapsed().as_secs_f64();
+                    if el >= 2.0 {
+                        state
+                            .stream_fps
+                            .store((frames as f64 / el).round() as u32, Ordering::Relaxed);
+                        frames = 0;
+                        window_start = Instant::now();
+                    }
+                }
+                Err(e) => {
+                    state.log(format!("Screen sharing capture error: {}", e));
+                    thread::sleep(Duration::from_millis(500));
+                }
+            }
+            let target = Duration::from_millis((1000 / target_fps) as u64);
+            let elapsed = t0.elapsed();
+            if elapsed < target {
+                thread::sleep(target - elapsed);
+            }
+        }
+    });
+}

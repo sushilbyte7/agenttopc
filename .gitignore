@@ -14,3 +14,6 @@ build/
 # Local runtime files
 activity-log.txt
 UniversalBridgeFiles/
+
+# Rust build output
+rust/target/

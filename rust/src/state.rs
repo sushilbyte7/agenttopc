@@ -1,0 +1,288 @@
+use crate::config::{load_config, new_pairing_code, save_config, Config};
+use std::collections::{HashMap, VecDeque};
+use std::fs::{create_dir_all, OpenOptions};
+use std::io::Write;
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
+
+pub const PAUSED_ERROR: &str = "Screen sharing is PAUSED by the user on this PC. \
+No screen image is available until the user presses Resume Screen Share in the agent dashboard.";
+
+#[derive(Clone)]
+pub struct CapturedFrame {
+    pub data: Arc<Vec<u8>>,
+    pub format: &'static str,
+    pub width: u32,
+    pub height: u32,
+    pub captured_at: Instant,
+    pub seq: u64,
+}
+
+pub struct FrameSlot {
+    pub frame: Option<CapturedFrame>,
+    pub next_seq: u64,
+}
+
+pub struct AuthRateLimiter {
+    pub failures: HashMap<String, Vec<Instant>>,
+    pub blocked_until: HashMap<String, Instant>,
+}
+
+impl AuthRateLimiter {
+    pub fn new() -> Self {
+        Self {
+            failures: HashMap::new(),
+            blocked_until: HashMap::new(),
+        }
+    }
+
+    pub fn is_blocked(&mut self, ip: &str) -> bool {
+        if let Some(until) = self.blocked_until.get(ip) {
+            if Instant::now() < *until {
+                return true;
+            }
+            self.blocked_until.remove(ip);
+        }
+        false
+    }
+
+    pub fn record_success(&mut self, ip: &str) {
+        self.failures.remove(ip);
+    }
+
+    /// Returns true if this IP just got blocked (10 failures within 60s).
+    pub fn record_failure(&mut self, ip: &str) -> bool {
+        let now = Instant::now();
+        let entry = self.failures.entry(ip.to_string()).or_default();
+        entry.retain(|t| now.duration_since(*t).as_secs() < 60);
+        entry.push(now);
+        if entry.len() >= 10 {
+            entry.clear();
+            self.blocked_until
+                .insert(ip.to_string(), now + std::time::Duration::from_secs(60));
+            return true;
+        }
+        false
+    }
+}
+
+pub struct AppState {
+    pub cfg: Mutex<Config>,
+    pub server_running: AtomicBool,
+    pub sharing_paused: AtomicBool,
+    pub quitting: AtomicBool,
+    pub frame_width: AtomicU32,
+    pub frame_quality: AtomicU32,
+    pub frame_fps_target: AtomicU32,
+    pub stream_fps: AtomicU32,
+    pub frame_calls: AtomicU64,
+    pub latest_frame: Mutex<FrameSlot>,
+    pub frame_cond: Condvar,
+    pub auth_limiter: Mutex<AuthRateLimiter>,
+    pub logs: Mutex<VecDeque<String>>,
+    pub log_version: AtomicU64,
+    pub ui_hwnd: Mutex<isize>,
+    pub border_hwnd: Mutex<isize>,
+    pub server_handle: Mutex<Option<Arc<tiny_http::Server>>>,
+    pub cached_ips: Mutex<Vec<String>>,
+}
+
+pub const WM_APP_REFRESH: u32 = 0x8000 + 42;
+pub const WM_APP_BORDER_SYNC: u32 = 0x8000 + 43;
+
+impl AppState {
+    pub fn new() -> Arc<Self> {
+        let cfg = load_config();
+        Arc::new(Self {
+            cfg: Mutex::new(cfg),
+            server_running: AtomicBool::new(false),
+            sharing_paused: AtomicBool::new(false),
+            quitting: AtomicBool::new(false),
+            frame_width: AtomicU32::new(1280),
+            frame_quality: AtomicU32::new(55),
+            frame_fps_target: AtomicU32::new(10),
+            stream_fps: AtomicU32::new(0),
+            frame_calls: AtomicU64::new(0),
+            latest_frame: Mutex::new(FrameSlot {
+                frame: None,
+                next_seq: 1,
+            }),
+            frame_cond: Condvar::new(),
+            auth_limiter: Mutex::new(AuthRateLimiter::new()),
+            logs: Mutex::new(VecDeque::with_capacity(400)),
+            log_version: AtomicU64::new(0),
+            ui_hwnd: Mutex::new(0),
+            border_hwnd: Mutex::new(0),
+            server_handle: Mutex::new(None),
+            cached_ips: Mutex::new(Vec::new()),
+        })
+    }
+
+    pub fn log(&self, msg: impl AsRef<str>) {
+        let (hh, mm, ss, ymd) = format_now();
+        let line = format!("{:02}:{:02}:{:02}  {}", hh, mm, ss, msg.as_ref());
+        {
+            let mut logs = self.logs.lock().unwrap();
+            if logs.len() >= 400 {
+                logs.pop_front();
+            }
+            logs.push_back(line.clone());
+        }
+        self.log_version.fetch_add(1, Ordering::Relaxed);
+        let folder = self.cfg.lock().unwrap().approved_folder.clone();
+        if create_dir_all(&folder).is_ok() {
+            let log_path = Path::new(&folder).join("activity-log.txt");
+            if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(log_path) {
+                let _ = writeln!(f, "{} {}", ymd, line);
+            }
+        }
+        self.notify_ui(WM_APP_REFRESH);
+    }
+
+    pub fn notify_ui(&self, msg: u32) {
+        let hwnd = *self.ui_hwnd.lock().unwrap();
+        if hwnd != 0 {
+            unsafe {
+                windows_sys::Win32::UI::WindowsAndMessaging::PostMessageW(
+                    hwnd as _, msg, 0, 0,
+                );
+            }
+        }
+    }
+
+    pub fn notify_border(&self) {
+        let hwnd = *self.border_hwnd.lock().unwrap();
+        if hwnd != 0 {
+            unsafe {
+                windows_sys::Win32::UI::WindowsAndMessaging::PostMessageW(
+                    hwnd as _,
+                    WM_APP_BORDER_SYNC,
+                    0,
+                    0,
+                );
+            }
+        }
+    }
+
+    pub fn perm(&self, name: &str) -> bool {
+        self.cfg.lock().unwrap().permissions.get(name)
+    }
+
+    pub fn set_perm(&self, name: &str, value: bool) {
+        {
+            let mut cfg = self.cfg.lock().unwrap();
+            cfg.permissions.set(name, value);
+            save_config(&cfg);
+        }
+        self.log(format!(
+            "Permission {} -> {}",
+            name,
+            if value { "ON" } else { "OFF" }
+        ));
+        if name == "screen_sharing" {
+            if !value {
+                self.sharing_paused.store(false, Ordering::SeqCst);
+                self.clear_frame();
+            }
+            self.notify_border();
+        }
+        self.notify_ui(WM_APP_REFRESH);
+    }
+
+    pub fn set_sharing_paused(&self, paused: bool, source: &str) {
+        self.sharing_paused.store(paused, Ordering::SeqCst);
+        if paused {
+            self.clear_frame();
+            self.log(format!(
+                "Screen sharing PAUSED by user ({}). Screen endpoints return 403.",
+                source
+            ));
+        } else {
+            self.log(format!("Screen sharing RESUMED by user ({}).", source));
+        }
+        self.notify_border();
+        self.notify_ui(WM_APP_REFRESH);
+    }
+
+    pub fn clear_frame(&self) {
+        let mut slot = self.latest_frame.lock().unwrap();
+        slot.frame = None;
+        self.stream_fps.store(0, Ordering::Relaxed);
+        self.frame_cond.notify_all();
+    }
+
+    pub fn regenerate_code(&self) -> String {
+        let code = new_pairing_code();
+        {
+            let mut cfg = self.cfg.lock().unwrap();
+            cfg.pairing_code = code.clone();
+            save_config(&cfg);
+        }
+        self.log("Pairing code regenerated.");
+        self.notify_ui(WM_APP_REFRESH);
+        code
+    }
+
+    pub fn pairing_code(&self) -> String {
+        self.cfg.lock().unwrap().pairing_code.clone()
+    }
+
+    pub fn approved_folder(&self) -> String {
+        let folder = self.cfg.lock().unwrap().approved_folder.clone();
+        let _ = create_dir_all(&folder);
+        let welcome = Path::new(&folder).join("welcome.txt");
+        if !welcome.exists() {
+            let _ = std::fs::write(
+                welcome,
+                format!(
+                    "{} approved folder.\nOnly files in this folder can be listed/read by the AI.\n",
+                    crate::config::APP_NAME
+                ),
+            );
+        }
+        folder
+    }
+}
+
+fn format_now() -> (u32, u32, u32, String) {
+    // Use Windows GetLocalTime for accurate local timestamps
+    #[repr(C)]
+    #[derive(Default)]
+    struct SystemTimeWin {
+        year: u16,
+        month: u16,
+        day_of_week: u16,
+        day: u16,
+        hour: u16,
+        minute: u16,
+        second: u16,
+        milliseconds: u16,
+    }
+    extern "system" {
+        fn GetLocalTime(lp: *mut SystemTimeWin);
+    }
+    let mut st = SystemTimeWin::default();
+    unsafe {
+        GetLocalTime(&mut st);
+    }
+    if st.year == 0 {
+        let secs = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        return (
+            ((secs / 3600) % 24) as u32,
+            ((secs / 60) % 60) as u32,
+            (secs % 60) as u32,
+            "1970-01-01".to_string(),
+        );
+    }
+    (
+        st.hour as u32,
+        st.minute as u32,
+        st.second as u32,
+        format!("{:04}-{:02}-{:02}", st.year, st.month, st.day),
+    )
+}
