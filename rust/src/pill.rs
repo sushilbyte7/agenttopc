@@ -21,10 +21,11 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, GetClientRect, GetCursorPos, GetWindowRect, KillTimer,
     LoadCursorW, RegisterClassW, SetCursor, SetForegroundWindow, SetTimer,
-    SetWindowDisplayAffinity, SetWindowPos, ShowWindow, HWND_TOPMOST, IDC_ARROW, IDC_HAND,
-    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_RESTORE, SW_SHOW,
-    SW_SHOWNOACTIVATE, WM_DESTROY, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_PAINT, WM_SIZE,
-    WM_TIMER, WNDCLASSW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    SetWindowDisplayAffinity, SetWindowPos, ShowWindow, SystemParametersInfoW, HWND_TOPMOST,
+    IDC_ARROW, IDC_HAND, SPI_GETWORKAREA, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE,
+    SW_RESTORE, SW_SHOW, SW_SHOWNOACTIVATE, WM_DESTROY, WM_LBUTTONDOWN, WM_LBUTTONUP,
+    WM_MOUSEMOVE, WM_PAINT, WM_SIZE, WM_TIMER, WNDCLASSW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+    WS_EX_TOPMOST, WS_POPUP,
 };
 
 const WDA_EXCLUDEFROMCAPTURE: u32 = 0x0000_0011;
@@ -34,7 +35,8 @@ const ANIM_TICK_MS: u32 = 16;
 // Base logical sizes (multiplied by DPI scale)
 const PILL_BASE_W: f32 = 388.0;
 const PILL_BASE_H: f32 = 54.0;
-const PANEL_EXTRA_H: f32 = 176.0;
+// Panel contents: 10 (top gap) + 32 (status) + 10 + 36 (btn1) + 8 + 36 (btn2) + 8 + 36 (btn3) + 14 (bottom pad) = 190
+const PANEL_EXTRA_H: f32 = 190.0;
 
 // Smooth palette (exact values matching dashboard & inspected Smooth screenshot)
 const BG_HEX_BGR: u32 = 0x000A_0D0A; // #0a0d0a BGR COLORREF
@@ -961,6 +963,17 @@ fn blit_pixmap(hwnd: HWND, ctx: &mut PillCtx, pm: &Pixmap) {
     }
 }
 
+fn work_area() -> (i32, i32, i32, i32) {
+    let mut rc: RECT = unsafe { std::mem::zeroed() };
+    let ok = unsafe { SystemParametersInfoW(SPI_GETWORKAREA, 0, &mut rc as *mut _ as _, 0) };
+    if ok != 0 && rc.right > rc.left && rc.bottom > rc.top {
+        (rc.left, rc.top, rc.right, rc.bottom)
+    } else {
+        let (sw, sh) = screen_size();
+        (0, 0, sw, sh)
+    }
+}
+
 fn find_hit(hits: &[HitRect], x: f32, y: f32) -> Option<HitId> {
     for h in hits.iter().rev() {
         if x >= h.x && x <= h.x + h.w && y >= h.y && y <= h.y + h.h {
@@ -988,18 +1001,19 @@ fn sync_pill(hwnd: HWND) {
                 }
                 if active {
                     let s = ctx.scale;
+                    let (wl, wt, wr_s, wb) = work_area();
                     let w = (PILL_BASE_W * s).round() as i32;
                     let h = ((PILL_BASE_H + PANEL_EXTRA_H * ctx.expand_anim.pos.clamp(0.0, 1.05))
                         * s)
                         .round() as i32;
-                    let (sw, sh) = screen_size();
+                    let h = h.min((wb - wt - 12).max(40));
                     if !ctx.has_pos {
-                        ctx.pos_x = ((sw - w) / 2).max(0);
-                        ctx.pos_y = (16.0 * s).round() as i32;
+                        ctx.pos_x = ((wr_s - wl - w) / 2 + wl).max(wl);
+                        ctx.pos_y = wt + (16.0 * s).round() as i32;
                         ctx.has_pos = true;
                     }
-                    ctx.pos_x = ctx.pos_x.clamp(0, (sw - w).max(0));
-                    ctx.pos_y = ctx.pos_y.clamp(0, (sh - h).max(0));
+                    ctx.pos_x = ctx.pos_x.clamp(wl, (wr_s - w).max(wl));
+                    ctx.pos_y = ctx.pos_y.clamp(wt, (wb - 6 - h).max(wt));
                     if !ctx.visible {
                         ctx.visible = true;
                         ctx.pause_mix = SpringVal::new(target_mix, STATE_FADE_OMEGA, STATE_FADE_ZETA);
@@ -1133,7 +1147,7 @@ unsafe extern "system" fn pill_wndproc(
         }
         WM_TIMER => {
             if wparam == ANIM_TIMER_ID {
-                let mut resize: Option<(i32, i32)> = None;
+                let mut resize: Option<(i32, i32, i32, i32)> = None;
                 let mut need_repaint = false;
                 if let Some(m) = PILL_STATE.get() {
                     if let Ok(mut g) = m.lock() {
@@ -1163,12 +1177,20 @@ unsafe extern "system" fn pill_wndproc(
                                 ctx.expand_anim.step(dt);
                                 need_repaint = true;
                                 let s = ctx.scale;
+                                let (wl, wt, wr_s, wb) = work_area();
                                 let w = (PILL_BASE_W * s).round() as i32;
-                                let h = ((PILL_BASE_H
+                                let raw_h = ((PILL_BASE_H
                                     + PANEL_EXTRA_H * ctx.expand_anim.pos.clamp(0.0, 1.05))
                                     * s)
                                     .round() as i32;
-                                resize = Some((w, h));
+                                let h = raw_h.min((wb - wt - 12).max(40));
+                                let nx = ctx.pos_x.clamp(wl + 4, (wr_s - w - 4).max(wl + 4));
+                                let ny = if ctx.pos_y + h > wb - 6 {
+                                    (wb - 6 - h).max(wt + 4)
+                                } else {
+                                    ctx.pos_y.max(wt + 4)
+                                };
+                                resize = Some((nx, ny, w, h));
                                 if !ctx.expand_anim.is_settled() {
                                     active = true;
                                 }
@@ -1187,15 +1209,15 @@ unsafe extern "system" fn pill_wndproc(
                         }
                     }
                 }
-                if let Some((w, h)) = resize {
+                if let Some((x, y, w, h)) = resize {
                     SetWindowPos(
                         hwnd,
                         HWND_TOPMOST,
-                        0,
-                        0,
+                        x,
+                        y,
                         w,
                         h,
-                        SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
+                        SWP_NOZORDER | SWP_NOACTIVATE,
                     );
                 }
                 if need_repaint {
