@@ -33,9 +33,9 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 };
 
 // Bundled fonts (single standalone EXE, zero external files)
-static FONT_DISPLAY_BYTES: &[u8] = include_bytes!("../../desktop/fonts/SpaceGrotesk-Bold.ttf");
-static FONT_BODY_BYTES: &[u8] = include_bytes!("../../desktop/fonts/Inter-Regular.ttf");
-static FONT_BODY_BOLD_BYTES: &[u8] = include_bytes!("../../desktop/fonts/Inter-Bold.ttf");
+pub(crate) static FONT_DISPLAY_BYTES: &[u8] = include_bytes!("../../desktop/fonts/SpaceGrotesk-Bold.ttf");
+pub(crate) static FONT_BODY_BYTES: &[u8] = include_bytes!("../../desktop/fonts/Inter-Regular.ttf");
+pub(crate) static FONT_BODY_BOLD_BYTES: &[u8] = include_bytes!("../../desktop/fonts/Inter-Bold.ttf");
 static ICON_ICO_BYTES: &[u8] = include_bytes!("../../desktop/icon.ico");
 
 const WM_TRAY_ICON: u32 = 0x8000 + 50;
@@ -1754,6 +1754,7 @@ fn handle_click(hwnd: HWND, ctx: &mut UiCtx, id: HitId) {
             } else if let Err(e) = start_server(ctx.state.clone()) {
                 ctx.state.log(format!("Server start failed: {}", e));
             }
+            ctx.state.notify_pill();
         }
         HitId::CopyCode => {
             let code = ctx.state.pairing_code();
@@ -1889,6 +1890,10 @@ fn quit_completely(hwnd: HWND, ctx: &mut UiCtx, source: &str) {
         let bh = *ctx.state.border_hwnd.lock().unwrap();
         if bh != 0 {
             DestroyWindow(bh as _);
+        }
+        let ph = *ctx.state.pill_hwnd.lock().unwrap();
+        if ph != 0 {
+            DestroyWindow(ph as _);
         }
         PostQuitMessage(0);
     }

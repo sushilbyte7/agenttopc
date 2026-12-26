@@ -85,12 +85,14 @@ pub struct AppState {
     pub log_version: AtomicU64,
     pub ui_hwnd: Mutex<isize>,
     pub border_hwnd: Mutex<isize>,
+    pub pill_hwnd: Mutex<isize>,
     pub server_handle: Mutex<Option<Arc<tiny_http::Server>>>,
     pub cached_ips: Mutex<Vec<String>>,
 }
 
 pub const WM_APP_REFRESH: u32 = 0x8000 + 42;
 pub const WM_APP_BORDER_SYNC: u32 = 0x8000 + 43;
+pub const WM_APP_PILL_SYNC: u32 = 0x8000 + 44;
 
 impl AppState {
     pub fn new() -> Arc<Self> {
@@ -115,6 +117,7 @@ impl AppState {
             log_version: AtomicU64::new(0),
             ui_hwnd: Mutex::new(0),
             border_hwnd: Mutex::new(0),
+            pill_hwnd: Mutex::new(0),
             server_handle: Mutex::new(None),
             cached_ips: Mutex::new(Vec::new()),
         })
@@ -166,6 +169,20 @@ impl AppState {
         }
     }
 
+    pub fn notify_pill(&self) {
+        let hwnd = *self.pill_hwnd.lock().unwrap();
+        if hwnd != 0 {
+            unsafe {
+                windows_sys::Win32::UI::WindowsAndMessaging::PostMessageW(
+                    hwnd as _,
+                    WM_APP_PILL_SYNC,
+                    0,
+                    0,
+                );
+            }
+        }
+    }
+
     pub fn perm(&self, name: &str) -> bool {
         self.cfg.lock().unwrap().permissions.get(name)
     }
@@ -187,6 +204,7 @@ impl AppState {
                 self.clear_frame();
             }
             self.notify_border();
+            self.notify_pill();
         }
         self.notify_ui(WM_APP_REFRESH);
     }
@@ -203,6 +221,7 @@ impl AppState {
             self.log(format!("Screen sharing RESUMED by user ({}).", source));
         }
         self.notify_border();
+        self.notify_pill();
         self.notify_ui(WM_APP_REFRESH);
     }
 

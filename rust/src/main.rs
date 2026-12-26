@@ -2,6 +2,7 @@
 
 mod border;
 mod config;
+mod pill;
 mod server;
 mod state;
 mod tools;
@@ -56,6 +57,10 @@ fn spawn_killswitch_hotkey(state: Arc<AppState>) {
                 if bh != 0 {
                     windows_sys::Win32::UI::WindowsAndMessaging::DestroyWindow(bh as _);
                 }
+                let ph = *state.pill_hwnd.lock().unwrap();
+                if ph != 0 {
+                    windows_sys::Win32::UI::WindowsAndMessaging::DestroyWindow(ph as _);
+                }
                 std::process::exit(0);
             }
         }
@@ -89,8 +94,9 @@ fn main() {
     // Register global Ctrl+Alt+K kill switch hotkey
     spawn_killswitch_hotkey(state.clone());
 
-    // Create screen border overlay + dashboard glass window
+    // Create screen border overlay + floating pill bar + dashboard glass window
     let _border = border::create_border_window(state.clone());
+    let _pill = pill::create_pill_window(state.clone());
     let _dash = ui::create_dashboard_window(state.clone());
     state.log("Dashboard window ready.");
 
