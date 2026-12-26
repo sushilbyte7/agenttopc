@@ -6,7 +6,8 @@ use fontdue::{Font, FontSettings};
 use std::collections::HashMap;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, OnceLock};
-use tiny_skia::{Color, FillRule, Paint, PathBuilder, Pixmap, Stroke, Transform};
+use std::time::Instant;
+use tiny_skia::{Color, FillRule, LineCap, LineJoin, Paint, PathBuilder, Pixmap, Stroke, Transform};
 use windows_sys::Win32::Foundation::{HMODULE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{
     BeginPaint, BitBlt, CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, EndPaint,
@@ -22,12 +23,13 @@ use windows_sys::Win32::UI::Shell::{
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreateIconFromResourceEx, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
     DestroyIcon, DestroyMenu, DestroyWindow, GetClientRect, GetCursorPos, GetWindowRect,
-    LoadCursorW, PostQuitMessage, RegisterClassW, SetCursor, SetForegroundWindow, SetWindowPos,
-    ShowWindow, TrackPopupMenu, HICON, HWND_TOP, IDC_ARROW, IDC_HAND, LR_DEFAULTCOLOR, MF_SEPARATOR,
-    MF_STRING, SW_HIDE, SW_RESTORE, SW_SHOW, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_NONOTIFY,
-    TPM_RETURNCMD, WM_CLOSE, WM_DESTROY, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP,
-    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_RBUTTONUP, WM_SETICON, WM_SIZE, WNDCLASSW,
-    WS_EX_APPWINDOW, WS_OVERLAPPEDWINDOW,
+    KillTimer, LoadCursorW, PostQuitMessage, RegisterClassW, SetCursor, SetForegroundWindow,
+    SetTimer, SetWindowPos, ShowWindow, SystemParametersInfoW, TrackPopupMenu, HICON, HWND_TOP,
+    IDC_ARROW, IDC_HAND, LR_DEFAULTCOLOR, MF_SEPARATOR, MF_STRING, SPI_GETWORKAREA, SWP_NOACTIVATE,
+    SWP_NOZORDER, SW_HIDE, SW_RESTORE, SW_SHOW, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_NONOTIFY,
+    TPM_RETURNCMD, WM_CLOSE, WM_DESTROY, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN,
+    WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_RBUTTONUP, WM_SETICON, WM_SIZE,
+    WM_TIMER, WNDCLASSW, WS_EX_APPWINDOW, WS_OVERLAPPEDWINDOW,
 };
 
 // Bundled fonts (single standalone EXE, zero external files)
@@ -41,31 +43,139 @@ const TRAY_ID: u32 = 1;
 const IDM_OPEN: usize = 1001;
 const IDM_PAUSE: usize = 1002;
 const IDM_QUIT: usize = 1003;
+const ANIM_TIMER_ID: usize = 7;
+const ANIM_TICK_MS: u32 = 16; // ~60 fps while animating; killed immediately when settled
 
-// Smooth black + mint-green glass palette
-const BG_GLASS: (u8, u8, u8, u8) = (9, 12, 9, 174);
-const CARD_GLASS: (u8, u8, u8, u8) = (18, 24, 18, 186);
-const CARD_BORDER: (u8, u8, u8, u8) = (44, 56, 44, 210);
-const SECONDARY: (u8, u8, u8, u8) = (34, 42, 34, 225);
-const SECONDARY_HOVER: (u8, u8, u8, u8) = (48, 59, 48, 240);
-const SECONDARY_PRESS: (u8, u8, u8, u8) = (26, 33, 26, 240);
-const MINT: (u8, u8, u8, u8) = (120, 217, 140, 255);
-const MINT_HOVER: (u8, u8, u8, u8) = (146, 229, 162, 255);
-const MINT_PRESS: (u8, u8, u8, u8) = (96, 196, 118, 255);
-const MINT_INK: (u8, u8, u8, u8) = (8, 20, 10, 255);
-const WHITE: (u8, u8, u8, u8) = (242, 245, 242, 255);
-const MUTED: (u8, u8, u8, u8) = (160, 168, 160, 255);
-const DIVIDER: (u8, u8, u8, u8) = (42, 52, 42, 185);
-const DANGER: (u8, u8, u8, u8) = (240, 108, 122, 255);
-const DANGER_BG: (u8, u8, u8, u8) = (40, 18, 22, 195);
-const DANGER_BTN: (u8, u8, u8, u8) = (206, 54, 48, 245);
-const DANGER_BTN_HOVER: (u8, u8, u8, u8) = (224, 72, 66, 255);
-const DANGER_BTN_PRESS: (u8, u8, u8, u8) = (176, 40, 36, 255);
-const DISABLED_BG: (u8, u8, u8, u8) = (26, 32, 26, 175);
-const DISABLED_FG: (u8, u8, u8, u8) = (100, 110, 100, 255);
-const LOG_BG: (u8, u8, u8, u8) = (10, 13, 10, 210);
+// Deep-black + mint palette (values inspected from Smooth palette & screenshot; original code)
+// High tint alpha keeps the window deep near-pure black over colorful wallpapers with Acrylic blur.
+const BG_HEX_BGR: u32 = 0x000A_0D0A; // #0a0d0a as Win32 COLORREF (0x00BBGGRR)
+const TEXT_HEX_BGR: u32 = 0x00F8_F6F6; // #f6f6f8 as Win32 COLORREF
+const BG_GLASS: (u8, u8, u8, u8) = (10, 13, 10, 232); // #0a0d0a translucent for blur
+const CARD_SURFACE: (u8, u8, u8, u8) = (25, 29, 25, 240); // #191d19, borderless
+const CARD_HOVER: (u8, u8, u8, u8) = (32, 37, 32, 244);
+const SECONDARY: (u8, u8, u8, u8) = (36, 40, 36, 244);
+const SECONDARY_HOVER: (u8, u8, u8, u8) = (50, 56, 50, 248);
+const SECONDARY_PRESS: (u8, u8, u8, u8) = (28, 32, 28, 248);
+const MINT: (u8, u8, u8, u8) = (129, 218, 133, 255); // #81da85
+const MINT_HOVER: (u8, u8, u8, u8) = (150, 228, 154, 255);
+const MINT_PRESS: (u8, u8, u8, u8) = (106, 196, 110, 255);
+const MINT_INK: (u8, u8, u8, u8) = (16, 16, 20, 255); // #101014 on_accent
+const TOGGLE_OFF_TRACK: (u8, u8, u8, u8) = (53, 57, 53, 255); // #353935
+const TOGGLE_OFF_TRACK_HOVER: (u8, u8, u8, u8) = (68, 72, 68, 255);
+const TOGGLE_OFF_KNOB: (u8, u8, u8, u8) = (187, 188, 187, 255); // #bbbcbb
+const TOGGLE_ON_KNOB: (u8, u8, u8, u8) = (16, 16, 20, 255); // #101014
+const TEXT_PRIMARY: (u8, u8, u8, u8) = (246, 246, 248, 255); // #f6f6f8
+const TEXT_DIM: (u8, u8, u8, u8) = (255, 255, 255, 168); // white @ 0.66
+const TEXT_FAINT: (u8, u8, u8, u8) = (255, 255, 255, 108); // white @ 0.42
+const ROW_DIVIDER: (u8, u8, u8, u8) = (255, 255, 255, 18); // subtle hairline
+const STATUS_GOOD: (u8, u8, u8, u8) = (74, 222, 128, 255); // #4ade80
+const DANGER: (u8, u8, u8, u8) = (248, 113, 113, 255); // #f87171
+const DANGER_BG: (u8, u8, u8, u8) = (15, 12, 13, 242);
+const DANGER_BTN: (u8, u8, u8, u8) = (206, 54, 54, 255);
+const DANGER_BTN_HOVER: (u8, u8, u8, u8) = (224, 72, 72, 255);
+const DANGER_BTN_PRESS: (u8, u8, u8, u8) = (176, 40, 40, 255);
+const KILL_BG: (u8, u8, u8, u8) = (36, 18, 20, 240);
+const KILL_HOVER: (u8, u8, u8, u8) = (54, 26, 30, 245);
+const KILL_PRESS: (u8, u8, u8, u8) = (68, 30, 35, 250);
+const DISABLED_BG: (u8, u8, u8, u8) = (30, 34, 30, 200);
+const DISABLED_FG: (u8, u8, u8, u8) = (110, 116, 110, 255);
+const LOG_BG: (u8, u8, u8, u8) = (10, 13, 10, 245);
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+// Layout base units (multiplied by DPI scale)
+const LOG_DRAWER_EXTRA_H: f32 = 142.0;
+const BASE_COLLAPSED_CLIENT_H: f32 = 626.0;
+const BASE_CLIENT_W: f32 = 920.0;
+
+// Spring parameters matching the inspected motion feel (mass-1 harmonic oscillator)
+const FEEDBACK_OMEGA: f32 = 32.0; // hover & press feedback (critically damped)
+const FEEDBACK_ZETA: f32 = 1.0;
+const TOGGLE_OMEGA: f32 = 22.0; // sliding toggle knob (follow spring)
+const TOGGLE_ZETA: f32 = 0.82;
+const PANEL_OPEN_OMEGA: f32 = 15.0; // collapsible drawer open
+const PANEL_OPEN_ZETA: f32 = 0.78;
+const PANEL_CLOSE_OMEGA: f32 = 19.0; // collapsible drawer close (no bounce)
+const PANEL_CLOSE_ZETA: f32 = 1.0;
+const PRESS_SHRINK: f32 = 0.055; // button scales to 0.945 while pressed
+
+/// Original analytical mass-1 damped spring with velocity preservation on retarget.
+#[derive(Clone, Copy)]
+struct SpringVal {
+    pos: f32,
+    vel: f32,
+    target: f32,
+    omega: f32,
+    zeta: f32,
+}
+
+impl SpringVal {
+    fn new(initial: f32, omega: f32, zeta: f32) -> Self {
+        Self {
+            pos: initial,
+            vel: 0.0,
+            target: initial,
+            omega,
+            zeta,
+        }
+    }
+
+    fn set_target(&mut self, target: f32, omega: f32, zeta: f32) {
+        self.target = target;
+        self.omega = omega;
+        self.zeta = zeta;
+    }
+
+    fn is_settled(&self) -> bool {
+        (self.pos - self.target).abs() < 0.0005 && self.vel.abs() < 0.002
+    }
+
+    fn step(&mut self, dt: f32) {
+        if self.is_settled() {
+            self.pos = self.target;
+            self.vel = 0.0;
+            return;
+        }
+        // Semi-implicit Euler in substeps for unconditional stability even at high omega.
+        let substeps = 4;
+        let h = dt.clamp(0.0, 0.05) / substeps as f32;
+        let w2 = self.omega * self.omega;
+        let c = 2.0 * self.zeta * self.omega;
+        for _ in 0..substeps {
+            let disp = self.pos - self.target;
+            let acc = -w2 * disp - c * self.vel;
+            self.vel += acc * h;
+            self.pos += self.vel * h;
+        }
+        if self.is_settled() {
+            self.pos = self.target;
+            self.vel = 0.0;
+        }
+    }
+}
+
+struct HitAnim {
+    hover: SpringVal,
+    press: SpringVal,
+}
+
+impl HitAnim {
+    fn new() -> Self {
+        Self {
+            hover: SpringVal::new(0.0, FEEDBACK_OMEGA, FEEDBACK_ZETA),
+            press: SpringVal::new(0.0, FEEDBACK_OMEGA, FEEDBACK_ZETA),
+        }
+    }
+
+    fn is_settled(&self) -> bool {
+        self.hover.is_settled() && self.press.is_settled()
+    }
+
+    fn step(&mut self, dt: f32) {
+        self.hover.step(dt);
+        self.press.step(dt);
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 enum HitId {
     StartStopBridge,
     CopyCode,
@@ -74,6 +184,7 @@ enum HitId {
     Perm(&'static str),
     PauseResume,
     Autostart,
+    ToggleLog,
     EmergencyDisconnect,
     KillSwitch,
     PowerConfirmCancel,
@@ -101,11 +212,15 @@ struct UiCtx {
     fonts: Fonts,
     glyph_cache: HashMap<(u8, u32, char), (fontdue::Metrics, Vec<u8>)>,
     hits: Vec<HitRect>,
+    hit_anims: HashMap<HitId, HitAnim>,
+    toggle_anims: HashMap<HitId, SpringVal>,
     hovered: Option<HitId>,
     pressed: Option<HitId>,
     scale: f32,
     win_w: i32,
     win_h: i32,
+    log_expanded: bool,
+    log_anim: SpringVal,
     log_scroll: f32,
     log_max_scroll: f32,
     log_rect: (f32, f32, f32, f32),
@@ -113,7 +228,10 @@ struct UiCtx {
     scroll_drag_start_y: f32,
     scroll_drag_start_val: f32,
     power_modal_open: bool,
-    toast: Option<(String, std::time::Instant)>,
+    toast: Option<(String, Instant)>,
+    timer_active: bool,
+    last_anim_tick: Instant,
+    frame_nonclient_h: i32,
     icon_big: HICON,
     icon_small: HICON,
     tray_added: bool,
@@ -129,6 +247,20 @@ unsafe impl Sync for UiCtx {}
 
 static UI_STATE: OnceLock<std::sync::Mutex<Option<UiCtx>>> = OnceLock::new();
 
+fn lerp_u8(a: u8, b: u8, t: f32) -> u8 {
+    let t = t.clamp(0.0, 1.0);
+    (a as f32 + (b as f32 - a as f32) * t).round().clamp(0.0, 255.0) as u8
+}
+
+fn lerp_col(a: (u8, u8, u8, u8), b: (u8, u8, u8, u8), t: f32) -> (u8, u8, u8, u8) {
+    (
+        lerp_u8(a.0, b.0, t),
+        lerp_u8(a.1, b.1, t),
+        lerp_u8(a.2, b.2, t),
+        lerp_u8(a.3, b.3, t),
+    )
+}
+
 fn trim_working_set() {
     extern "system" {
         fn GetCurrentProcess() -> *mut core::ffi::c_void;
@@ -139,9 +271,75 @@ fn trim_working_set() {
     }
 }
 
+fn ensure_anim_timer(hwnd: HWND, ctx: &mut UiCtx) {
+    if !ctx.timer_active {
+        ctx.last_anim_tick = Instant::now();
+        unsafe {
+            SetTimer(hwnd, ANIM_TIMER_ID, ANIM_TICK_MS, None);
+        }
+        ctx.timer_active = true;
+    }
+}
+
+fn stop_anim_timer(hwnd: HWND, ctx: &mut UiCtx) {
+    if ctx.timer_active {
+        unsafe {
+            KillTimer(hwnd, ANIM_TIMER_ID);
+        }
+        ctx.timer_active = false;
+    }
+}
+
+fn get_hit_anim(ctx: &UiCtx, id: HitId) -> (f32, f32) {
+    match ctx.hit_anims.get(&id) {
+        Some(a) => (a.hover.pos.clamp(0.0, 1.0), a.press.pos.clamp(0.0, 1.2)),
+        None => (0.0, 0.0),
+    }
+}
+
+fn get_toggle_pos(ctx: &mut UiCtx, id: HitId, on: bool) -> f32 {
+    let target = if on { 1.0 } else { 0.0 };
+    let sp = ctx
+        .toggle_anims
+        .entry(id)
+        .or_insert_with(|| SpringVal::new(target, TOGGLE_OMEGA, TOGGLE_ZETA));
+    sp.pos
+}
+
+fn update_hover_press_springs(hwnd: HWND, ctx: &mut UiCtx, new_hover: Option<HitId>, new_press: Option<HitId>) {
+    let mut changed = false;
+    if new_hover != ctx.hovered {
+        if let Some(old) = ctx.hovered {
+            let a = ctx.hit_anims.entry(old).or_insert_with(HitAnim::new);
+            a.hover.set_target(0.0, FEEDBACK_OMEGA, FEEDBACK_ZETA);
+            changed = true;
+        }
+        if let Some(nh) = new_hover {
+            let a = ctx.hit_anims.entry(nh).or_insert_with(HitAnim::new);
+            a.hover.set_target(1.0, FEEDBACK_OMEGA, FEEDBACK_ZETA);
+            changed = true;
+        }
+        ctx.hovered = new_hover;
+    }
+    if new_press != ctx.pressed {
+        if let Some(old) = ctx.pressed {
+            let a = ctx.hit_anims.entry(old).or_insert_with(HitAnim::new);
+            a.press.set_target(0.0, FEEDBACK_OMEGA, FEEDBACK_ZETA);
+            changed = true;
+        }
+        if let Some(np) = new_press {
+            let a = ctx.hit_anims.entry(np).or_insert_with(HitAnim::new);
+            a.press.set_target(1.0, FEEDBACK_OMEGA, FEEDBACK_ZETA);
+            changed = true;
+        }
+        ctx.pressed = new_press;
+    }
+    if changed {
+        ensure_anim_timer(hwnd, ctx);
+    }
+}
+
 fn load_icon_from_ico_bytes(ico: &[u8], target_px: i32) -> HICON {
-    // Parse ICO directory and pick closest image size
-    // NOTE: CreateIconFromResourceEx accepts PNG or DIB frames (Win10/11).
     if ico.len() < 6 {
         return std::ptr::null_mut();
     }
@@ -174,7 +372,7 @@ fn load_icon_from_ico_bytes(ico: &[u8], target_px: i32) -> HICON {
         CreateIconFromResourceEx(
             slice.as_ptr() as *mut u8,
             size as u32,
-            1, // fIcon = TRUE
+            1,
             0x0003_0000,
             target_px,
             target_px,
@@ -200,7 +398,7 @@ fn enable_glass_blur(hwnd: HWND) {
         let dwm_name = wide("dwmapi.dll");
         let hdwm: HMODULE = LoadLibraryW(dwm_name.as_ptr());
         if !hdwm.is_null() {
-            // 1. Extend DWM frame across full client area so alpha channels composite blur
+            // 1. Extend DWM frame across full client area so alpha channel composites blur.
             if let Some(proc) = GetProcAddress(hdwm, b"DwmExtendFrameIntoClientArea\0".as_ptr()) {
                 let func: FnDwmExtend = std::mem::transmute(proc);
                 let margins = Margins {
@@ -211,14 +409,20 @@ fn enable_glass_blur(hwnd: HWND) {
                 };
                 let _ = func(hwnd, &margins);
             }
-            // 2. Dark title bar + rounded corners + Win11 Acrylic system backdrop
+            // 2. Dark mode + deep-black title bar matching background + white title text + rounded corners + Acrylic blur.
             if let Some(proc) = GetProcAddress(hdwm, b"DwmSetWindowAttribute\0".as_ptr()) {
                 let func: FnDwmSetAttr = std::mem::transmute(proc);
                 let dark: i32 = 1;
                 let round: i32 = 2; // DWMWCP_ROUND
-                let acrylic: i32 = 3; // DWMSBT_TRANSIENTWINDOW (Acrylic blur)
+                let border_col: u32 = BG_HEX_BGR; // DWMWA_BORDER_COLOR = 34
+                let caption_col: u32 = BG_HEX_BGR; // DWMWA_CAPTION_COLOR = 35
+                let text_col: u32 = TEXT_HEX_BGR; // DWMWA_TEXT_COLOR = 36
+                let acrylic: i32 = 3; // DWMSBT_TRANSIENTWINDOW (Acrylic)
                 let _ = func(hwnd, 20, &dark as *const _ as _, 4);
                 let _ = func(hwnd, 33, &round as *const _ as _, 4);
+                let _ = func(hwnd, 34, &border_col as *const _ as _, 4);
+                let _ = func(hwnd, 35, &caption_col as *const _ as _, 4);
+                let _ = func(hwnd, 36, &text_col as *const _ as _, 4);
                 if func(hwnd, 38, &acrylic as *const _ as _, 4) == 0 {
                     win11_ok = true;
                 }
@@ -252,7 +456,7 @@ fn enable_glass_blur(hwnd: HWND) {
                     let mut policy = AccentPolicy {
                         accent_state: 4, // ACCENT_ENABLE_ACRYLICBLURBEHIND
                         accent_flags: 2,
-                        gradient_color: 0xAA0B0E0A, // AABBGGRR deep black glass tint
+                        gradient_color: 0xE60A_0D0A, // AABBGGRR deep black acrylic tint
                         animation_id: 0,
                     };
                     let mut data = WinCompAttrData {
@@ -344,6 +548,32 @@ fn fill_rect(pm: &mut Pixmap, x: f32, y: f32, w: f32, h: f32, col: (u8, u8, u8, 
         let mut paint = Paint::default();
         paint.set_color(color(col));
         pm.fill_rect(rect, &paint, Transform::identity(), None);
+    }
+}
+
+fn draw_chevron(pm: &mut Pixmap, cx: f32, cy: f32, size: f32, angle_rad: f32, col: (u8, u8, u8, u8), width: f32) {
+    // Points right (>) at angle 0, rotates smoothly to down (v) at PI/2
+    let pts = [(-size * 0.4, -size * 0.72), (size * 0.42, 0.0), (-size * 0.4, size * 0.72)];
+    let (sn, cs) = angle_rad.sin_cos();
+    let rot = |px: f32, py: f32| (cx + px * cs - py * sn, cy + px * sn + py * cs);
+    let p0 = rot(pts[0].0, pts[0].1);
+    let p1 = rot(pts[1].0, pts[1].1);
+    let p2 = rot(pts[2].0, pts[2].1);
+    let mut pb = PathBuilder::new();
+    pb.move_to(p0.0, p0.1);
+    pb.line_to(p1.0, p1.1);
+    pb.line_to(p2.0, p2.1);
+    if let Some(path) = pb.finish() {
+        let mut paint = Paint::default();
+        paint.set_color(color(col));
+        paint.anti_alias = true;
+        let stroke = Stroke {
+            width,
+            line_cap: LineCap::Round,
+            line_join: LineJoin::Round,
+            ..Stroke::default()
+        };
+        pm.stroke_path(&path, &paint, &stroke, Transform::identity(), None);
     }
 }
 
@@ -439,7 +669,6 @@ fn draw_text(
                 }
                 let a = sa * cov;
                 let idx = ((py * pw + px_i) * 4) as usize;
-                // Existing pixel is premultiplied RGBA
                 let da = data[idx + 3] as f32 / 255.0;
                 let dr = data[idx] as f32 / 255.0;
                 let dg = data[idx + 1] as f32 / 255.0;
@@ -519,8 +748,8 @@ fn draw_button(
     ctx_hits: &mut Vec<HitRect>,
     fonts: &Fonts,
     cache: &mut HashMap<(u8, u32, char), (fontdue::Metrics, Vec<u8>)>,
-    hovered: Option<HitId>,
-    pressed: Option<HitId>,
+    hover_t: f32,
+    press_t: f32,
     id: HitId,
     x: f32,
     y: f32,
@@ -536,63 +765,87 @@ fn draw_button(
     outline: Option<(u8, u8, u8, u8)>,
     enabled: bool,
 ) {
-    let (bg, text_col) = if !enabled {
-        (DISABLED_BG, DISABLED_FG)
-    } else if pressed == Some(id) {
-        (pfill, fg)
-    } else if hovered == Some(id) {
-        (hfill, fg)
+    let (bg, text_col, scale_f) = if !enabled {
+        (DISABLED_BG, DISABLED_FG, 1.0)
     } else {
-        (fill, fg)
+        let base_hover = lerp_col(fill, hfill, hover_t);
+        let c = lerp_col(base_hover, pfill, press_t.clamp(0.0, 1.0));
+        let sc = (1.0 - PRESS_SHRINK * press_t).clamp(0.92, 1.02);
+        (c, fg, sc)
     };
-    fill_rrect(pm, x, y, w, h, r, bg);
+    let cx = x + w * 0.5;
+    let cy = y + h * 0.5;
+    let sw = w * scale_f;
+    let sh = h * scale_f;
+    let sx = cx - sw * 0.5;
+    let sy = cy - sh * 0.5;
+    let sr = r * scale_f;
+
+    fill_rrect(pm, sx, sy, sw, sh, sr, bg);
     if let Some(oc) = outline {
-        let ocol = if enabled { oc } else { DIVIDER };
-        stroke_rrect(pm, x, y, w, h, r, 1.3, ocol);
+        let ocol = if enabled { oc } else { ROW_DIVIDER };
+        stroke_rrect(pm, sx, sy, sw, sh, sr, 1.25, ocol);
     }
-    draw_text_centered(pm, fonts, cache, 2, px, x, y, w, h, label, text_col);
+    draw_text_centered(
+        pm,
+        fonts,
+        cache,
+        2,
+        px * scale_f,
+        sx,
+        sy,
+        sw,
+        sh,
+        label,
+        text_col,
+    );
     if enabled {
+        // Keep hit box at unscaled bounds so rapid clicks always register cleanly.
         ctx_hits.push(HitRect { id, x, y, w, h });
     }
 }
 
+/// Sliding capsule toggle matching the inspected Smooth toggle look & spring slide.
 #[allow(clippy::too_many_arguments)]
-fn draw_pill(
+fn draw_toggle(
     pm: &mut Pixmap,
     ctx_hits: &mut Vec<HitRect>,
-    fonts: &Fonts,
-    cache: &mut HashMap<(u8, u32, char), (fontdue::Metrics, Vec<u8>)>,
-    hovered: Option<HitId>,
-    pressed: Option<HitId>,
+    toggle_t: f32,
+    hover_t: f32,
+    press_t: f32,
     id: HitId,
     x: f32,
     y: f32,
     w: f32,
     h: f32,
-    on: bool,
-    px: f32,
 ) {
-    let (bg, fg, label) = if on {
-        let c = if pressed == Some(id) {
-            MINT_PRESS
-        } else if hovered == Some(id) {
-            MINT_HOVER
-        } else {
-            MINT
-        };
-        (c, MINT_INK, "On")
-    } else {
-        let c = if pressed == Some(id) {
-            SECONDARY_PRESS
-        } else if hovered == Some(id) {
-            SECONDARY_HOVER
-        } else {
-            SECONDARY
-        };
-        (c, WHITE, "Off")
-    };
-    fill_rrect(pm, x, y, w, h, h * 0.5, bg);
-    draw_text_centered(pm, fonts, cache, 2, px, x, y, w, h, label, fg);
+    let sc = (1.0 - 0.05 * press_t).clamp(0.92, 1.02);
+    let cx = x + w * 0.5;
+    let cy = y + h * 0.5;
+    let sw = w * sc;
+    let sh = h * sc;
+    let sx = cx - sw * 0.5;
+    let sy = cy - sh * 0.5;
+
+    let off_track = lerp_col(TOGGLE_OFF_TRACK, TOGGLE_OFF_TRACK_HOVER, hover_t);
+    let on_track = lerp_col(MINT, MINT_HOVER, hover_t * 0.5);
+    let track_col = lerp_col(off_track, on_track, toggle_t);
+    let knob_col = lerp_col(TOGGLE_OFF_KNOB, TOGGLE_ON_KNOB, toggle_t);
+
+    fill_rrect(pm, sx, sy, sw, sh, sh * 0.5, track_col);
+
+    // Circular knob slides smoothly from left to right with slight elastic stretch on press.
+    let inset = sh * 0.14;
+    let knob_d = sh - inset * 2.0;
+    let travel = (sw - inset * 2.0 - knob_d).max(0.0);
+    let t_clamped = toggle_t.clamp(-0.08, 1.08);
+    let knob_x = sx + inset + travel * t_clamped;
+    let knob_y = sy + inset;
+    let knob_w = knob_d * (1.0 + 0.14 * press_t.clamp(0.0, 1.0));
+    let adj_x = (knob_x - (knob_w - knob_d) * toggle_t.clamp(0.0, 1.0))
+        .clamp(sx + inset * 0.7, sx + sw - inset * 0.7 - knob_w);
+    fill_rrect(pm, adj_x, knob_y, knob_w, knob_d, knob_d * 0.5, knob_col);
+
     ctx_hits.push(HitRect { id, x, y, w, h });
 }
 
@@ -644,6 +897,28 @@ fn ensure_surface(ctx: &mut UiCtx, w: i32, h: i32) {
     }
 }
 
+fn work_area() -> (i32, i32, i32, i32) {
+    let mut rc: RECT = unsafe { std::mem::zeroed() };
+    let ok = unsafe {
+        SystemParametersInfoW(SPI_GETWORKAREA, 0, &mut rc as *mut _ as _, 0)
+    };
+    if ok != 0 && rc.right > rc.left && rc.bottom > rc.top {
+        (rc.left, rc.top, rc.right, rc.bottom)
+    } else {
+        let (sw, sh) = screen_size();
+        (0, 0, sw, sh)
+    }
+}
+
+fn desired_window_height_for(ctx: &UiCtx) -> i32 {
+    let (_wl, wt, _wr, wb) = work_area();
+    let max_h = (wb - wt - 16).max(520);
+    let client_h = ((BASE_COLLAPSED_CLIENT_H + LOG_DRAWER_EXTRA_H * ctx.log_anim.pos.clamp(0.0, 1.05))
+        * ctx.scale)
+        .round() as i32;
+    (client_h + ctx.frame_nonclient_h).min(max_h)
+}
+
 fn render_dashboard(ctx: &mut UiCtx) -> Option<Pixmap> {
     let w = ctx.win_w.max(320) as u32;
     let h = ctx.win_h.max(320) as u32;
@@ -667,7 +942,7 @@ fn render_dashboard(ctx: &mut UiCtx) -> Option<Pixmap> {
         pad,
         36.0 * s,
         APP_NAME,
-        WHITE,
+        TEXT_PRIMARY,
         0.0,
         None,
     );
@@ -680,7 +955,7 @@ fn render_dashboard(ctx: &mut UiCtx) -> Option<Pixmap> {
         pad,
         56.0 * s,
         &format!("Desktop Agent, version {}", VERSION),
-        MUTED,
+        TEXT_DIM,
         0.0,
         None,
     );
@@ -690,63 +965,40 @@ fn render_dashboard(ctx: &mut UiCtx) -> Option<Pixmap> {
     let btn_h = 40.0 * s;
     let btn_x = wf - pad - btn_w;
     let btn_y = 19.0 * s;
-    if running {
-        draw_button(
-            &mut pm,
-            &mut ctx.hits,
-            &ctx.fonts,
-            &mut ctx.glyph_cache,
-            ctx.hovered,
-            ctx.pressed,
-            HitId::StartStopBridge,
-            btn_x,
-            btn_y,
-            btn_w,
-            btn_h,
-            10.0 * s,
-            "Stop Bridge",
-            13.0 * s,
-            SECONDARY,
-            SECONDARY_HOVER,
-            SECONDARY_PRESS,
-            WHITE,
-            Some(CARD_BORDER),
-            true,
-        );
-    } else {
-        draw_button(
-            &mut pm,
-            &mut ctx.hits,
-            &ctx.fonts,
-            &mut ctx.glyph_cache,
-            ctx.hovered,
-            ctx.pressed,
-            HitId::StartStopBridge,
-            btn_x,
-            btn_y,
-            btn_w,
-            btn_h,
-            10.0 * s,
-            "Start Bridge",
-            13.0 * s,
-            MINT,
-            MINT_HOVER,
-            MINT_PRESS,
-            MINT_INK,
-            None,
-            true,
-        );
-    }
+    let (h_ss, p_ss) = get_hit_anim(ctx, HitId::StartStopBridge);
+    draw_button(
+        &mut pm,
+        &mut ctx.hits,
+        &ctx.fonts,
+        &mut ctx.glyph_cache,
+        h_ss,
+        p_ss,
+        HitId::StartStopBridge,
+        btn_x,
+        btn_y,
+        btn_w,
+        btn_h,
+        10.0 * s,
+        if running { "Stop Bridge" } else { "Start Bridge" },
+        13.0 * s,
+        if running { SECONDARY } else { MINT },
+        if running { SECONDARY_HOVER } else { MINT_HOVER },
+        if running { SECONDARY_PRESS } else { MINT_PRESS },
+        if running { TEXT_PRIMARY } else { MINT_INK },
+        None,
+        true,
+    );
 
     let st_label = if running {
         "Bridge active"
     } else {
         "Bridge stopped"
     };
-    let st_col = if running { MINT } else { DANGER };
-    let st_w = measure_text(&ctx.fonts, &mut ctx.glyph_cache, 2, 13.0 * s, st_label, 0.0);
+    let dot_col = if running { STATUS_GOOD } else { DANGER };
+    let text_col = if running { TEXT_PRIMARY } else { DANGER };
+    let st_w = measure_text(&ctx.fonts, &mut ctx.glyph_cache, 0, 13.0 * s, st_label, 0.0);
     let st_x = btn_x - 18.0 * s - st_w;
-    fill_rrect(&mut pm, st_x - 14.0 * s, 35.0 * s, 8.0 * s, 8.0 * s, 4.0 * s, st_col);
+    fill_rrect(&mut pm, st_x - 14.0 * s, 35.0 * s, 8.0 * s, 8.0 * s, 4.0 * s, dot_col);
     draw_text(
         &mut pm,
         &ctx.fonts,
@@ -756,65 +1008,67 @@ fn render_dashboard(ctx: &mut UiCtx) -> Option<Pixmap> {
         st_x,
         43.5 * s,
         st_label,
-        st_col,
+        text_col,
         0.0,
         None,
     );
 
     // Subtle header divider
-    fill_rect(&mut pm, pad, header_h - 1.0, wf - pad * 2.0, 1.0, DIVIDER);
+    fill_rect(&mut pm, pad, header_h - 1.0, wf - pad * 2.0, 1.0, ROW_DIVIDER);
 
-    // --- Bottom danger bar ---
+    // --- Bottom danger bar (pinned to bottom of window) ---
     let danger_h = 62.0 * s;
     let danger_y = hf - danger_h;
     fill_rect(&mut pm, 0.0, danger_y, wf, danger_h, DANGER_BG);
-    fill_rect(&mut pm, 0.0, danger_y, wf, 1.0, (70, 32, 38, 200));
+    fill_rect(&mut pm, 0.0, danger_y, wf, 1.0, (248, 113, 113, 45));
 
+    let (h_em, p_em) = get_hit_anim(ctx, HitId::EmergencyDisconnect);
     draw_button(
         &mut pm,
         &mut ctx.hits,
         &ctx.fonts,
         &mut ctx.glyph_cache,
-        ctx.hovered,
-        ctx.pressed,
+        h_em,
+        p_em,
         HitId::EmergencyDisconnect,
         pad,
         danger_y + 12.0 * s,
         178.0 * s,
         38.0 * s,
-        9.0 * s,
+        10.0 * s,
         "Emergency disconnect",
         12.5 * s,
         DANGER_BTN,
         DANGER_BTN_HOVER,
         DANGER_BTN_PRESS,
-        WHITE,
+        TEXT_PRIMARY,
         None,
         true,
     );
 
     let kill_w = 166.0 * s;
     let kill_x = wf - pad - kill_w;
+    let (h_k, p_k) = get_hit_anim(ctx, HitId::KillSwitch);
     draw_button(
         &mut pm,
         &mut ctx.hits,
         &ctx.fonts,
         &mut ctx.glyph_cache,
-        ctx.hovered,
-        ctx.pressed,
+        h_k,
+        p_k,
         HitId::KillSwitch,
         kill_x,
         danger_y + 12.0 * s,
         kill_w,
         38.0 * s,
-        9.0 * s,
+        10.0 * s,
         "Kill switch: close",
         12.5 * s,
-        (38, 18, 22, 200),
-        (56, 26, 31, 220),
-        (68, 30, 36, 235),
-        (246, 170, 178, 255),
-        Some((200, 92, 106, 210)),
+        KILL_BG,
+        KILL_HOVER,
+        KILL_PRESS,
+        (252, 165, 165, 255),
+        Some((248, 113, 113, 175)),
         true,
     );
     let hk_text = "Ctrl+Alt+K";
@@ -828,23 +1082,25 @@ fn render_dashboard(ctx: &mut UiCtx) -> Option<Pixmap> {
         kill_x - 14.0 * s - hk_w,
         danger_y + 35.0 * s,
         hk_text,
-        MUTED,
+        TEXT_FAINT,
         0.0,
         None,
     );
 
     // --- Main two-column area ---
-    let body_y = header_h + 16.0 * s;
+    let body_y = header_h + 14.0 * s;
     let gap = 18.0 * s;
     let content_w = wf - pad * 2.0;
     let left_w = (content_w * 0.40).clamp(260.0 * s, 390.0 * s);
     let right_x = pad + left_w + gap;
     let right_w = content_w - left_w - gap;
 
-    // Left glass card: Pairing code + addresses
-    let left_h = 304.0 * s;
-    fill_rrect(&mut pm, pad, body_y, left_w, left_h, 14.0 * s, CARD_GLASS);
-    stroke_rrect(&mut pm, pad, body_y, left_w, left_h, 14.0 * s, 1.0, CARD_BORDER);
+    // Left card: Pairing code + addresses (borderless by default; thin mint outline when Bridge is active)
+    let left_h = 306.0 * s;
+    fill_rrect(&mut pm, pad, body_y, left_w, left_h, 14.0 * s, CARD_SURFACE);
+    if running {
+        stroke_rrect(&mut pm, pad, body_y, left_w, left_h, 14.0 * s, 1.35, MINT);
+    }
 
     let lp = pad + 20.0 * s;
     let lw = left_w - 40.0 * s;
@@ -857,11 +1113,12 @@ fn render_dashboard(ctx: &mut UiCtx) -> Option<Pixmap> {
         lp,
         body_y + 32.0 * s,
         "Pairing code",
-        WHITE,
+        TEXT_PRIMARY,
         0.0,
         None,
     );
 
+    // Pairing code in crisp white (mint green reserved strictly for active outline, ON toggles, primary action button)
     let code = ctx.state.pairing_code();
     draw_text(
         &mut pm,
@@ -872,58 +1129,60 @@ fn render_dashboard(ctx: &mut UiCtx) -> Option<Pixmap> {
         lp,
         body_y + 82.0 * s,
         &code,
-        MINT,
+        TEXT_PRIMARY,
         6.0 * s,
         None,
     );
 
     let half_w = (lw - 10.0 * s) * 0.5;
+    let (h_cc, p_cc) = get_hit_anim(ctx, HitId::CopyCode);
     draw_button(
         &mut pm,
         &mut ctx.hits,
         &ctx.fonts,
         &mut ctx.glyph_cache,
-        ctx.hovered,
-        ctx.pressed,
+        h_cc,
+        p_cc,
         HitId::CopyCode,
         lp,
         body_y + 100.0 * s,
         half_w,
         36.0 * s,
-        9.0 * s,
+        10.0 * s,
         "Copy code",
         12.5 * s,
         SECONDARY,
         SECONDARY_HOVER,
         SECONDARY_PRESS,
-        WHITE,
-        Some(CARD_BORDER),
+        TEXT_PRIMARY,
+        None,
         true,
     );
+    let (h_rg, p_rg) = get_hit_anim(ctx, HitId::Regenerate);
     draw_button(
         &mut pm,
         &mut ctx.hits,
         &ctx.fonts,
         &mut ctx.glyph_cache,
-        ctx.hovered,
-        ctx.pressed,
+        h_rg,
+        p_rg,
         HitId::Regenerate,
         lp + half_w + 10.0 * s,
         body_y + 100.0 * s,
         half_w,
         36.0 * s,
-        9.0 * s,
+        10.0 * s,
         "Regenerate",
         12.5 * s,
         SECONDARY,
         SECONDARY_HOVER,
         SECONDARY_PRESS,
-        WHITE,
-        Some(CARD_BORDER),
+        TEXT_PRIMARY,
+        None,
         true,
     );
 
-    fill_rect(&mut pm, lp, body_y + 150.0 * s, lw, 1.0, DIVIDER);
+    fill_rect(&mut pm, lp, body_y + 150.0 * s, lw, 1.0, ROW_DIVIDER);
 
     let port = ctx.state.cfg.lock().unwrap().port;
     let ips = ctx.state.cached_ips.lock().unwrap().clone();
@@ -938,7 +1197,7 @@ fn render_dashboard(ctx: &mut UiCtx) -> Option<Pixmap> {
             lp,
             iy,
             &format!("http://{}:{}", ip, port),
-            WHITE,
+            TEXT_PRIMARY,
             0.0,
             Some((lp, body_y, lw, left_h)),
         );
@@ -954,32 +1213,33 @@ fn render_dashboard(ctx: &mut UiCtx) -> Option<Pixmap> {
             lp,
             iy,
             "No LAN/Tailscale IP found",
-            MUTED,
+            TEXT_DIM,
             0.0,
             None,
         );
     }
 
+    let (h_ci, p_ci) = get_hit_anim(ctx, HitId::CopyConnectInfo);
     draw_button(
         &mut pm,
         &mut ctx.hits,
         &ctx.fonts,
         &mut ctx.glyph_cache,
-        ctx.hovered,
-        ctx.pressed,
+        h_ci,
+        p_ci,
         HitId::CopyConnectInfo,
         lp,
         body_y + 206.0 * s,
         lw,
         38.0 * s,
-        9.0 * s,
+        10.0 * s,
         "Copy connect info",
         12.5 * s,
         SECONDARY,
         SECONDARY_HOVER,
         SECONDARY_PRESS,
-        WHITE,
-        Some(CARD_BORDER),
+        TEXT_PRIMARY,
+        None,
         true,
     );
 
@@ -990,18 +1250,17 @@ fn render_dashboard(ctx: &mut UiCtx) -> Option<Pixmap> {
         1,
         11.0 * s,
         lp,
-        body_y + 264.0 * s,
+        body_y + 266.0 * s,
         lw,
         15.0 * s,
         "Only approved Tailscale devices with this pairing code can connect.",
-        MUTED,
+        TEXT_FAINT,
     );
 
-    // Small status card under pairing code: Start with Windows + Approved folder
+    // Lower-left card: Start with Windows + Approved folder (borderless)
     let opt_y = body_y + left_h + 14.0 * s;
     let opt_h = 84.0 * s;
-    fill_rrect(&mut pm, pad, opt_y, left_w, opt_h, 14.0 * s, CARD_GLASS);
-    stroke_rrect(&mut pm, pad, opt_y, left_w, opt_h, 14.0 * s, 1.0, CARD_BORDER);
+    fill_rrect(&mut pm, pad, opt_y, left_w, opt_h, 14.0 * s, CARD_SURFACE);
     draw_text(
         &mut pm,
         &ctx.fonts,
@@ -1011,7 +1270,7 @@ fn render_dashboard(ctx: &mut UiCtx) -> Option<Pixmap> {
         lp,
         opt_y + 30.0 * s,
         "Start with Windows",
-        WHITE,
+        TEXT_PRIMARY,
         0.0,
         None,
     );
@@ -1024,25 +1283,24 @@ fn render_dashboard(ctx: &mut UiCtx) -> Option<Pixmap> {
         lp,
         opt_y + 48.0 * s,
         "Open in tray after sign-in",
-        MUTED,
+        TEXT_DIM,
         0.0,
         None,
     );
     let autostart = ctx.state.cfg.lock().unwrap().autostart_bridge;
-    draw_pill(
+    let t_auto = get_toggle_pos(ctx, HitId::Autostart, autostart);
+    let (h_auto, p_auto) = get_hit_anim(ctx, HitId::Autostart);
+    draw_toggle(
         &mut pm,
         &mut ctx.hits,
-        &ctx.fonts,
-        &mut ctx.glyph_cache,
-        ctx.hovered,
-        ctx.pressed,
+        t_auto,
+        h_auto,
+        p_auto,
         HitId::Autostart,
-        pad + left_w - 20.0 * s - 58.0 * s,
-        opt_y + 24.0 * s,
-        58.0 * s,
-        28.0 * s,
-        autostart,
-        11.5 * s,
+        pad + left_w - 20.0 * s - 48.0 * s,
+        opt_y + 25.0 * s,
+        48.0 * s,
+        26.0 * s,
     );
     let folder = ctx.state.cfg.lock().unwrap().approved_folder.clone();
     draw_text(
@@ -1054,15 +1312,14 @@ fn render_dashboard(ctx: &mut UiCtx) -> Option<Pixmap> {
         lp,
         opt_y + 70.0 * s,
         &format!("Folder: {}", folder),
-        MUTED,
+        TEXT_FAINT,
         0.0,
         Some((lp, opt_y, lw, opt_h)),
     );
 
-    // Right glass card: Permissions + Pause/Resume
-    let right_h = 402.0 * s;
-    fill_rrect(&mut pm, right_x, body_y, right_w, right_h, 14.0 * s, CARD_GLASS);
-    stroke_rrect(&mut pm, right_x, body_y, right_w, right_h, 14.0 * s, 1.0, CARD_BORDER);
+    // Right card: Permissions + Pause/Resume (borderless soft rounded surface)
+    let right_h = 404.0 * s;
+    fill_rrect(&mut pm, right_x, body_y, right_w, right_h, 14.0 * s, CARD_SURFACE);
 
     let rp = right_x + 20.0 * s;
     let rw = right_w - 40.0 * s;
@@ -1075,7 +1332,7 @@ fn render_dashboard(ctx: &mut UiCtx) -> Option<Pixmap> {
         rp,
         body_y + 30.0 * s,
         "Permissions (all default OFF)",
-        WHITE,
+        TEXT_PRIMARY,
         0.0,
         None,
     );
@@ -1094,7 +1351,7 @@ fn render_dashboard(ctx: &mut UiCtx) -> Option<Pixmap> {
     let row_h = 42.0 * s;
     for (idx, (key, title, desc, danger)) in perms.iter().enumerate() {
         let on = ctx.state.perm(key);
-        let tcol = if *danger { DANGER } else { WHITE };
+        let tcol = if *danger { DANGER } else { TEXT_PRIMARY };
         draw_text(
             &mut pm,
             &ctx.fonts,
@@ -1117,42 +1374,42 @@ fn render_dashboard(ctx: &mut UiCtx) -> Option<Pixmap> {
             rp,
             ry + 33.0 * s,
             desc,
-            MUTED,
+            TEXT_DIM,
             0.0,
-            Some((rp, ry, rw - 70.0 * s, row_h)),
+            Some((rp, ry, rw - 64.0 * s, row_h)),
         );
-        draw_pill(
+        let tid = HitId::Perm(key);
+        let tpos = get_toggle_pos(ctx, tid, on);
+        let (ht, pt) = get_hit_anim(ctx, tid);
+        draw_toggle(
             &mut pm,
             &mut ctx.hits,
-            &ctx.fonts,
-            &mut ctx.glyph_cache,
-            ctx.hovered,
-            ctx.pressed,
-            HitId::Perm(key),
-            rp + rw - 58.0 * s,
-            ry + 7.0 * s,
-            58.0 * s,
-            28.0 * s,
-            on,
-            11.5 * s,
+            tpos,
+            ht,
+            pt,
+            tid,
+            rp + rw - 48.0 * s,
+            ry + 8.0 * s,
+            48.0 * s,
+            26.0 * s,
         );
         ry += row_h;
         if idx + 1 < perms.len() {
-            fill_rect(&mut pm, rp, ry - 0.5, rw, 1.0, DIVIDER);
+            fill_rect(&mut pm, rp, ry - 0.5, rw, 1.0, ROW_DIVIDER);
         }
     }
 
     // Pause / Resume Screen Share bar at bottom of Permissions card
     let pr_y = body_y + right_h - 54.0 * s;
-    fill_rect(&mut pm, rp, pr_y - 6.0 * s, rw, 1.0, DIVIDER);
+    fill_rect(&mut pm, rp, pr_y - 6.0 * s, rw, 1.0, ROW_DIVIDER);
     let sharing_on = ctx.state.perm("screen_sharing");
     let paused = ctx.state.sharing_paused.load(Ordering::SeqCst);
     let (p_text, p_col) = if paused {
         ("PAUSED — screen hidden (403)", DANGER)
     } else if sharing_on {
-        ("Sharing active — rainbow border", MINT)
+        ("Sharing active — rainbow border", STATUS_GOOD)
     } else {
-        ("Screen sharing is off", MUTED)
+        ("Screen sharing is off", TEXT_DIM)
     };
     draw_text(
         &mut pm,
@@ -1169,143 +1426,200 @@ fn render_dashboard(ctx: &mut UiCtx) -> Option<Pixmap> {
     );
     let pb_w = 166.0 * s;
     let pb_x = rp + rw - pb_w;
-    if paused {
-        draw_button(
+    let (h_pr, p_pr) = get_hit_anim(ctx, HitId::PauseResume);
+    draw_button(
+        &mut pm,
+        &mut ctx.hits,
+        &ctx.fonts,
+        &mut ctx.glyph_cache,
+        h_pr,
+        p_pr,
+        HitId::PauseResume,
+        pb_x,
+        pr_y + 4.0 * s,
+        pb_w,
+        34.0 * s,
+        9.0 * s,
+        if paused { "Resume Screen Share" } else { "Pause Screen Share" },
+        11.5 * s,
+        if paused { MINT } else { SECONDARY },
+        if paused { MINT_HOVER } else { SECONDARY_HOVER },
+        if paused { MINT_PRESS } else { SECONDARY_PRESS },
+        if paused { MINT_INK } else { TEXT_PRIMARY },
+        None,
+        paused || sharing_on,
+    );
+
+    // --- Collapsible Activity Log card ---
+    let log_card_y = body_y + right_h + 14.0 * s;
+    let log_bar_h = 42.0 * s;
+    let log_card_h = (danger_y - log_card_y - 14.0 * s).max(log_bar_h);
+    let (h_log, p_log) = get_hit_anim(ctx, HitId::ToggleLog);
+    let log_bg = lerp_col(CARD_SURFACE, CARD_HOVER, h_log * 0.8 + p_log * 0.2);
+    fill_rrect(&mut pm, pad, log_card_y, content_w, log_card_h, 14.0 * s, log_bg);
+    if ctx.log_anim.pos > 0.12 {
+        // Subtle thin mint outline when Activity log is expanded (like active selection item)
+        let alpha = (ctx.log_anim.pos.clamp(0.0, 1.0) * 180.0).round() as u8;
+        stroke_rrect(
             &mut pm,
-            &mut ctx.hits,
-            &ctx.fonts,
-            &mut ctx.glyph_cache,
-            ctx.hovered,
-            ctx.pressed,
-            HitId::PauseResume,
-            pb_x,
-            pr_y + 4.0 * s,
-            pb_w,
-            34.0 * s,
-            8.0 * s,
-            "Resume Screen Share",
-            11.5 * s,
-            MINT,
-            MINT_HOVER,
-            MINT_PRESS,
-            MINT_INK,
-            None,
-            true,
-        );
-    } else {
-        draw_button(
-            &mut pm,
-            &mut ctx.hits,
-            &ctx.fonts,
-            &mut ctx.glyph_cache,
-            ctx.hovered,
-            ctx.pressed,
-            HitId::PauseResume,
-            pb_x,
-            pr_y + 4.0 * s,
-            pb_w,
-            34.0 * s,
-            8.0 * s,
-            "Pause Screen Share",
-            11.5 * s,
-            SECONDARY,
-            SECONDARY_HOVER,
-            SECONDARY_PRESS,
-            WHITE,
-            Some(CARD_BORDER),
-            sharing_on,
+            pad,
+            log_card_y,
+            content_w,
+            log_card_h,
+            14.0 * s,
+            1.2,
+            (MINT.0, MINT.1, MINT.2, alpha),
         );
     }
 
-    // --- Activity Log card ---
-    let log_card_y = body_y + right_h + 14.0 * s;
-    let log_card_h = (danger_y - log_card_y - 14.0 * s).max(110.0 * s);
-    fill_rrect(&mut pm, pad, log_card_y, content_w, log_card_h, 14.0 * s, CARD_GLASS);
-    stroke_rrect(&mut pm, pad, log_card_y, content_w, log_card_h, 14.0 * s, 1.0, CARD_BORDER);
+    // Header row (always clickable to expand/collapse)
+    let log_count = ctx.state.logs.lock().unwrap().len();
+    let chev_angle = ctx.log_anim.pos.clamp(0.0, 1.0) * std::f32::consts::FRAC_PI_2;
+    draw_chevron(
+        &mut pm,
+        pad + 22.0 * s,
+        log_card_y + log_bar_h * 0.5,
+        6.0 * s,
+        chev_angle,
+        if ctx.log_expanded { MINT } else { TEXT_DIM },
+        1.8 * s,
+    );
     draw_text(
         &mut pm,
         &ctx.fonts,
         &mut ctx.glyph_cache,
         0,
         13.5 * s,
-        pad + 18.0 * s,
-        log_card_y + 26.0 * s,
+        pad + 36.0 * s,
+        log_card_y + 25.5 * s,
         "Activity log",
-        WHITE,
+        TEXT_PRIMARY,
         0.0,
         None,
     );
-    let inner_x = pad + 16.0 * s;
-    let inner_y = log_card_y + 36.0 * s;
-    let inner_w = content_w - 32.0 * s;
-    let inner_h = (log_card_h - 48.0 * s).max(50.0 * s);
-    ctx.log_rect = (inner_x, inner_y, inner_w, inner_h);
-    fill_rrect(&mut pm, inner_x, inner_y, inner_w, inner_h, 8.0 * s, LOG_BG);
+    let badge_txt = if ctx.log_expanded {
+        format!("{} entries  •  click to hide", log_count)
+    } else {
+        format!("{} entries  •  click to expand", log_count)
+    };
+    let bw = measure_text(&ctx.fonts, &mut ctx.glyph_cache, 1, 11.0 * s, &badge_txt, 0.0);
+    draw_text(
+        &mut pm,
+        &ctx.fonts,
+        &mut ctx.glyph_cache,
+        1,
+        11.0 * s,
+        pad + content_w - 18.0 * s - bw,
+        log_card_y + 25.0 * s,
+        &badge_txt,
+        TEXT_FAINT,
+        0.0,
+        None,
+    );
+    ctx.hits.push(HitRect {
+        id: HitId::ToggleLog,
+        x: pad,
+        y: log_card_y,
+        w: content_w,
+        h: log_bar_h,
+    });
 
-    let line_h = 16.0 * s;
-    let logs: Vec<String> = ctx.state.logs.lock().unwrap().iter().cloned().collect();
-    let total_h = logs.len() as f32 * line_h + 10.0 * s;
-    let prev_max = ctx.log_max_scroll;
-    ctx.log_max_scroll = (total_h - inner_h).max(0.0);
-    if ctx.log_scroll >= prev_max - 4.0 * s && !ctx.dragging_scroll {
-        ctx.log_scroll = ctx.log_max_scroll;
-    }
-    ctx.log_scroll = ctx.log_scroll.clamp(0.0, ctx.log_max_scroll);
+    // Drawer content (only drawn when opening/expanded; entries keep recording while collapsed!)
+    let drawer_h = log_card_h - log_bar_h;
+    if drawer_h > 10.0 * s {
+        let inner_x = pad + 14.0 * s;
+        let inner_y = log_card_y + log_bar_h;
+        let inner_w = content_w - 28.0 * s;
+        let inner_h = (drawer_h - 12.0 * s).max(1.0);
+        ctx.log_rect = (inner_x, inner_y, inner_w, inner_h);
+        fill_rrect(&mut pm, inner_x, inner_y, inner_w, inner_h, 9.0 * s, LOG_BG);
 
-    let mut ly = inner_y + 18.0 * s - ctx.log_scroll;
-    let sb_w = 8.0 * s;
-    for line in &logs {
-        if ly >= inner_y - line_h && ly <= inner_y + inner_h + line_h {
-            draw_text(
-                &mut pm,
-                &ctx.fonts,
-                &mut ctx.glyph_cache,
-                1,
-                11.0 * s,
-                inner_x + 10.0 * s,
-                ly,
-                line,
-                (212, 224, 214, 255),
-                0.0,
-                Some((inner_x + 4.0 * s, inner_y + 2.0 * s, inner_w - sb_w - 10.0 * s, inner_h - 4.0 * s)),
-            );
+        let line_h = 16.0 * s;
+        let logs: Vec<String> = ctx.state.logs.lock().unwrap().iter().cloned().collect();
+        let total_h = logs.len() as f32 * line_h + 12.0 * s;
+        let prev_max = ctx.log_max_scroll;
+        ctx.log_max_scroll = (total_h - inner_h).max(0.0);
+        if ctx.log_scroll >= prev_max - 4.0 * s && !ctx.dragging_scroll {
+            ctx.log_scroll = ctx.log_max_scroll;
         }
-        ly += line_h;
-    }
+        ctx.log_scroll = ctx.log_scroll.clamp(0.0, ctx.log_max_scroll);
 
-    // Sleek dark scrollbar
-    if ctx.log_max_scroll > 0.0 {
-        let track_x = inner_x + inner_w - sb_w - 4.0 * s;
-        let track_y = inner_y + 4.0 * s;
-        let track_h = inner_h - 8.0 * s;
-        fill_rrect(&mut pm, track_x, track_y, sb_w, track_h, sb_w * 0.5, (24, 30, 24, 200));
-        let ratio = (inner_h / total_h).clamp(0.12, 1.0);
-        let thumb_h = (track_h * ratio).max(20.0 * s);
-        let frac = ctx.log_scroll / ctx.log_max_scroll;
-        let thumb_y = track_y + (track_h - thumb_h) * frac;
-        let thumb_col = if ctx.dragging_scroll || ctx.hovered == Some(HitId::LogScrollbar) {
-            (108, 128, 110, 240)
-        } else {
-            (64, 78, 66, 225)
-        };
-        fill_rrect(&mut pm, track_x, thumb_y, sb_w, thumb_h, sb_w * 0.5, thumb_col);
-        ctx.hits.push(HitRect {
-            id: HitId::LogScrollbar,
-            x: track_x - 3.0 * s,
-            y: track_y,
-            w: sb_w + 6.0 * s,
-            h: track_h,
-        });
+        let mut ly = inner_y + 18.0 * s - ctx.log_scroll;
+        let sb_w = 7.0 * s;
+        let text_clip = (
+            inner_x + 4.0 * s,
+            inner_y + 2.0 * s,
+            inner_w - sb_w - 12.0 * s,
+            inner_h - 4.0 * s,
+        );
+        let fade_a = (ctx.log_anim.pos.clamp(0.0, 1.0) * 235.0).round() as u8;
+        for line in &logs {
+            if ly >= inner_y - line_h && ly <= inner_y + inner_h + line_h {
+                draw_text(
+                    &mut pm,
+                    &ctx.fonts,
+                    &mut ctx.glyph_cache,
+                    1,
+                    11.0 * s,
+                    inner_x + 10.0 * s,
+                    ly,
+                    line,
+                    (222, 226, 222, fade_a),
+                    0.0,
+                    Some(text_clip),
+                );
+            }
+            ly += line_h;
+        }
+
+        if ctx.log_max_scroll > 0.0 && inner_h > 28.0 * s {
+            let track_x = inner_x + inner_w - sb_w - 4.0 * s;
+            let track_y = inner_y + 5.0 * s;
+            let track_h = inner_h - 10.0 * s;
+            fill_rrect(&mut pm, track_x, track_y, sb_w, track_h, sb_w * 0.5, (22, 26, 22, 220));
+            let ratio = (inner_h / total_h).clamp(0.14, 1.0);
+            let thumb_h = (track_h * ratio).max(18.0 * s);
+            let frac = ctx.log_scroll / ctx.log_max_scroll;
+            let thumb_y = track_y + (track_h - thumb_h) * frac;
+            let thumb_col = if ctx.dragging_scroll || ctx.hovered == Some(HitId::LogScrollbar) {
+                (96, 108, 98, 240)
+            } else {
+                (58, 66, 60, 230)
+            };
+            fill_rrect(&mut pm, track_x, thumb_y, sb_w, thumb_h, sb_w * 0.5, thumb_col);
+            ctx.hits.push(HitRect {
+                id: HitId::LogScrollbar,
+                x: track_x - 3.0 * s,
+                y: track_y,
+                w: sb_w + 6.0 * s,
+                h: track_h,
+            });
+        }
+    } else {
+        ctx.log_rect = (0.0, 0.0, 0.0, 0.0);
     }
 
     // Toast feedback (e.g. "Copied!")
     if let Some((msg, at)) = &ctx.toast {
-        if at.elapsed().as_secs_f32() < 1.8 {
+        let elapsed = at.elapsed().as_secs_f32();
+        if elapsed < 1.8 {
             let tw = measure_text(&ctx.fonts, &mut ctx.glyph_cache, 2, 12.0 * s, msg, 0.0) + 28.0 * s;
             let tx = (wf - tw) * 0.5;
             let ty = header_h + 10.0 * s;
             fill_rrect(&mut pm, tx, ty, tw, 30.0 * s, 15.0 * s, MINT);
-            draw_text_centered(&mut pm, &ctx.fonts, &mut ctx.glyph_cache, 2, 12.0 * s, tx, ty, tw, 30.0 * s, msg, MINT_INK);
+            draw_text_centered(
+                &mut pm,
+                &ctx.fonts,
+                &mut ctx.glyph_cache,
+                2,
+                12.0 * s,
+                tx,
+                ty,
+                tw,
+                30.0 * s,
+                msg,
+                MINT_INK,
+            );
         } else {
             ctx.toast = None;
         }
@@ -1314,13 +1628,13 @@ fn render_dashboard(ctx: &mut UiCtx) -> Option<Pixmap> {
     // --- Remote Power Confirmation Modal ---
     if ctx.power_modal_open {
         ctx.hits.clear();
-        fill_rect(&mut pm, 0.0, 0.0, wf, hf, (0, 0, 0, 150));
+        fill_rect(&mut pm, 0.0, 0.0, wf, hf, (0, 0, 0, 175));
         let mw = 440.0 * s;
         let mh = 224.0 * s;
         let mx = (wf - mw) * 0.5;
         let my = (hf - mh) * 0.5;
-        fill_rrect(&mut pm, mx, my, mw, mh, 14.0 * s, (18, 22, 18, 248));
-        stroke_rrect(&mut pm, mx, my, mw, mh, 14.0 * s, 1.4, (200, 92, 106, 220));
+        fill_rrect(&mut pm, mx, my, mw, mh, 14.0 * s, (20, 23, 20, 250));
+        stroke_rrect(&mut pm, mx, my, mw, mh, 14.0 * s, 1.3, (248, 113, 113, 200));
         draw_text(
             &mut pm,
             &ctx.fonts,
@@ -1345,43 +1659,45 @@ fn render_dashboard(ctx: &mut UiCtx) -> Option<Pixmap> {
             mw - 48.0 * s,
             18.0 * s,
             "It lets the connected AI shut down this PC or cancel a shutdown. Most users never need this — keep it Off unless you specifically want remote shutdown.",
-            WHITE,
+            TEXT_PRIMARY,
         );
+        let (h_en, p_en) = get_hit_anim(ctx, HitId::PowerConfirmEnable);
         draw_button(
             &mut pm,
             &mut ctx.hits,
             &ctx.fonts,
             &mut ctx.glyph_cache,
-            ctx.hovered,
-            ctx.pressed,
+            h_en,
+            p_en,
             HitId::PowerConfirmEnable,
             mx + mw - 24.0 * s - 134.0 * s - 10.0 * s - 132.0 * s,
             my + mh - 56.0 * s,
             132.0 * s,
             36.0 * s,
-            9.0 * s,
+            10.0 * s,
             "Enable anyway",
             12.0 * s,
-            (38, 18, 22, 230),
-            (56, 26, 31, 240),
-            (68, 30, 36, 245),
-            (246, 170, 178, 255),
-            Some((200, 92, 106, 210)),
+            KILL_BG,
+            KILL_HOVER,
+            KILL_PRESS,
+            (252, 165, 165, 255),
+            Some((248, 113, 113, 190)),
             true,
         );
+        let (h_ko, p_ko) = get_hit_anim(ctx, HitId::PowerConfirmCancel);
         draw_button(
             &mut pm,
             &mut ctx.hits,
             &ctx.fonts,
             &mut ctx.glyph_cache,
-            ctx.hovered,
-            ctx.pressed,
+            h_ko,
+            p_ko,
             HitId::PowerConfirmCancel,
             mx + mw - 24.0 * s - 134.0 * s,
             my + mh - 56.0 * s,
             134.0 * s,
             36.0 * s,
-            9.0 * s,
+            10.0 * s,
             "Keep Off",
             12.0 * s,
             MINT,
@@ -1442,11 +1758,13 @@ fn handle_click(hwnd: HWND, ctx: &mut UiCtx, id: HitId) {
         HitId::CopyCode => {
             let code = ctx.state.pairing_code();
             clipboard_set_text(&code);
-            ctx.toast = Some(("Pairing code copied".to_string(), std::time::Instant::now()));
+            ctx.toast = Some(("Pairing code copied".to_string(), Instant::now()));
+            ensure_anim_timer(hwnd, ctx);
         }
         HitId::Regenerate => {
             ctx.state.regenerate_code();
-            ctx.toast = Some(("Code regenerated".to_string(), std::time::Instant::now()));
+            ctx.toast = Some(("Code regenerated".to_string(), Instant::now()));
+            ensure_anim_timer(hwnd, ctx);
         }
         HitId::CopyConnectInfo => {
             let port = ctx.state.cfg.lock().unwrap().port;
@@ -1461,14 +1779,23 @@ fn handle_click(hwnd: HWND, ctx: &mut UiCtx, id: HitId) {
             lines.push("Header: X-Bridge-Token: <pairing code>".to_string());
             clipboard_set_text(&lines.join("\n"));
             ctx.state.log("Connect info copied to clipboard.");
-            ctx.toast = Some(("Connect info copied".to_string(), std::time::Instant::now()));
+            ctx.toast = Some(("Connect info copied".to_string(), Instant::now()));
+            ensure_anim_timer(hwnd, ctx);
         }
         HitId::Perm(key) => {
             let cur = ctx.state.perm(key);
             if key == "power" && !cur {
                 ctx.power_modal_open = true;
             } else {
-                ctx.state.set_perm(key, !cur);
+                let next = !cur;
+                let sp = ctx
+                    .toggle_anims
+                    .entry(id)
+                    .or_insert_with(|| SpringVal::new(if cur { 1.0 } else { 0.0 }, TOGGLE_OMEGA, TOGGLE_ZETA));
+                sp.set_target(if next { 1.0 } else { 0.0 }, TOGGLE_OMEGA, TOGGLE_ZETA);
+                ensure_anim_timer(hwnd, ctx);
+                // Execute action immediately — animation never delays behavior.
+                ctx.state.set_perm(key, next);
                 update_tray_tooltip(hwnd, ctx);
             }
         }
@@ -1477,6 +1804,12 @@ fn handle_click(hwnd: HWND, ctx: &mut UiCtx, id: HitId) {
         }
         HitId::PowerConfirmEnable => {
             ctx.power_modal_open = false;
+            let sp = ctx
+                .toggle_anims
+                .entry(HitId::Perm("power"))
+                .or_insert_with(|| SpringVal::new(0.0, TOGGLE_OMEGA, TOGGLE_ZETA));
+            sp.set_target(1.0, TOGGLE_OMEGA, TOGGLE_ZETA);
+            ensure_anim_timer(hwnd, ctx);
             ctx.state.set_perm("power", true);
         }
         HitId::PauseResume => {
@@ -1487,27 +1820,52 @@ fn handle_click(hwnd: HWND, ctx: &mut UiCtx, id: HitId) {
             }
         }
         HitId::Autostart => {
-            let new_val = {
+            let cur = ctx.state.cfg.lock().unwrap().autostart_bridge;
+            let next = !cur;
+            let sp = ctx
+                .toggle_anims
+                .entry(id)
+                .or_insert_with(|| SpringVal::new(if cur { 1.0 } else { 0.0 }, TOGGLE_OMEGA, TOGGLE_ZETA));
+            sp.set_target(if next { 1.0 } else { 0.0 }, TOGGLE_OMEGA, TOGGLE_ZETA);
+            ensure_anim_timer(hwnd, ctx);
+            {
                 let mut cfg = ctx.state.cfg.lock().unwrap();
-                cfg.autostart_bridge = !cfg.autostart_bridge;
+                cfg.autostart_bridge = next;
                 save_config(&cfg);
-                cfg.autostart_bridge
-            };
-            let res = ensure_windows_autostart(new_val);
+            }
+            let res = ensure_windows_autostart(next);
             ctx.state.log(format!(
                 "Start with Windows -> {} ({})",
-                if new_val { "ON" } else { "OFF" },
+                if next { "ON" } else { "OFF" },
                 if res.is_ok() { "ok" } else { "err" }
             ));
         }
+        HitId::ToggleLog => {
+            ctx.log_expanded = !ctx.log_expanded;
+            if ctx.log_expanded {
+                ctx.log_anim.set_target(1.0, PANEL_OPEN_OMEGA, PANEL_OPEN_ZETA);
+                ctx.log_scroll = ctx.log_max_scroll;
+            } else {
+                ctx.log_anim.set_target(0.0, PANEL_CLOSE_OMEGA, PANEL_CLOSE_ZETA);
+            }
+            ensure_anim_timer(hwnd, ctx);
+        }
         HitId::EmergencyDisconnect => {
             ctx.state.sharing_paused.store(false, Ordering::SeqCst);
+            for k in ["screen_control", "screen_sharing"] {
+                let sp = ctx
+                    .toggle_anims
+                    .entry(HitId::Perm(k))
+                    .or_insert_with(|| SpringVal::new(0.0, TOGGLE_OMEGA, TOGGLE_ZETA));
+                sp.set_target(0.0, TOGGLE_OMEGA, TOGGLE_ZETA);
+            }
             ctx.state.set_perm("screen_control", false);
             ctx.state.set_perm("screen_sharing", false);
             stop_server(&ctx.state);
             ctx.state.regenerate_code();
             ctx.state.log("EMERGENCY DISCONNECT: server stopped, sharing+control OFF, code regenerated.");
-            ctx.toast = Some(("Disconnected & code changed".to_string(), std::time::Instant::now()));
+            ctx.toast = Some(("Disconnected & code changed".to_string(), Instant::now()));
+            ensure_anim_timer(hwnd, ctx);
             update_tray_tooltip(hwnd, ctx);
         }
         HitId::KillSwitch => {
@@ -1518,6 +1876,7 @@ fn handle_click(hwnd: HWND, ctx: &mut UiCtx, id: HitId) {
 }
 
 fn quit_completely(hwnd: HWND, ctx: &mut UiCtx, source: &str) {
+    stop_anim_timer(hwnd, ctx);
     ctx.state.quitting.store(true, Ordering::SeqCst);
     ctx.state.sharing_paused.store(true, Ordering::SeqCst);
     ctx.state.set_perm("screen_control", false);
@@ -1643,6 +2002,36 @@ fn show_tray_menu(hwnd: HWND, ctx: &mut UiCtx) {
     }
 }
 
+fn sync_toggle_targets_from_state(hwnd: HWND, ctx: &mut UiCtx) {
+    let mut changed = false;
+    for key in ["screen_sharing", "screen_control", "files", "apps", "device", "power", "shell"] {
+        let on = ctx.state.perm(key);
+        let target = if on { 1.0 } else { 0.0 };
+        let id = HitId::Perm(key);
+        let sp = ctx
+            .toggle_anims
+            .entry(id)
+            .or_insert_with(|| SpringVal::new(target, TOGGLE_OMEGA, TOGGLE_ZETA));
+        if (sp.target - target).abs() > 0.01 {
+            sp.set_target(target, TOGGLE_OMEGA, TOGGLE_ZETA);
+            changed = true;
+        }
+    }
+    let autostart = ctx.state.cfg.lock().unwrap().autostart_bridge;
+    let atarget = if autostart { 1.0 } else { 0.0 };
+    let sp = ctx
+        .toggle_anims
+        .entry(HitId::Autostart)
+        .or_insert_with(|| SpringVal::new(atarget, TOGGLE_OMEGA, TOGGLE_ZETA));
+    if (sp.target - atarget).abs() > 0.01 {
+        sp.set_target(atarget, TOGGLE_OMEGA, TOGGLE_ZETA);
+        changed = true;
+    }
+    if changed {
+        ensure_anim_timer(hwnd, ctx);
+    }
+}
+
 unsafe extern "system" fn wndproc(
     hwnd: HWND,
     msg: u32,
@@ -1668,10 +2057,92 @@ unsafe extern "system" fn wndproc(
             InvalidateRect(hwnd, std::ptr::null(), 0);
             0
         }
+        WM_TIMER => {
+            if wparam == ANIM_TIMER_ID {
+                let mut resize_to: Option<(i32, i32, i32, i32)> = None;
+                let mut need_repaint = false;
+                if let Some(m) = UI_STATE.get() {
+                    if let Ok(mut g) = m.lock() {
+                        if let Some(ctx) = g.as_mut() {
+                            let now = Instant::now();
+                            let dt = now.duration_since(ctx.last_anim_tick).as_secs_f32().clamp(0.001, 0.05);
+                            ctx.last_anim_tick = now;
+
+                            let mut active = false;
+
+                            for a in ctx.hit_anims.values_mut() {
+                                if !a.is_settled() {
+                                    a.step(dt);
+                                    need_repaint = true;
+                                    if !a.is_settled() {
+                                        active = true;
+                                    }
+                                }
+                            }
+                            for sp in ctx.toggle_anims.values_mut() {
+                                if !sp.is_settled() {
+                                    sp.step(dt);
+                                    need_repaint = true;
+                                    if !sp.is_settled() {
+                                        active = true;
+                                    }
+                                }
+                            }
+                            if !ctx.log_anim.is_settled() {
+                                ctx.log_anim.step(dt);
+                                need_repaint = true;
+                                let mut wr: RECT = std::mem::zeroed();
+                                GetWindowRect(hwnd, &mut wr);
+                                let cur_w = (wr.right - wr.left).max(320);
+                                let target_h = desired_window_height_for(ctx);
+                                let (_wl, wt, _wr, wb) = work_area();
+                                // Keep the entire window (including bottom danger bar) above taskbar.
+                                let mut ny = wr.top;
+                                if ny + target_h > wb - 8 {
+                                    ny = (wb - 8 - target_h).max(wt + 4);
+                                }
+                                resize_to = Some((wr.left, ny, cur_w, target_h));
+                                if !ctx.log_anim.is_settled() {
+                                    active = true;
+                                }
+                            }
+                            if let Some((_, at)) = &ctx.toast {
+                                if at.elapsed().as_secs_f32() >= 1.8 {
+                                    ctx.toast = None;
+                                    need_repaint = true;
+                                } else {
+                                    active = true;
+                                }
+                            }
+
+                            if !active {
+                                stop_anim_timer(hwnd, ctx);
+                            }
+                        }
+                    }
+                }
+                if let Some((x, y, w, h)) = resize_to {
+                    SetWindowPos(
+                        hwnd,
+                        std::ptr::null_mut(),
+                        x,
+                        y,
+                        w,
+                        h,
+                        SWP_NOZORDER | SWP_NOACTIVATE,
+                    );
+                }
+                if need_repaint {
+                    InvalidateRect(hwnd, std::ptr::null(), 0);
+                }
+            }
+            0
+        }
         WM_APP_REFRESH => {
             if let Some(m) = UI_STATE.get() {
                 if let Ok(mut g) = m.lock() {
                     if let Some(ctx) = g.as_mut() {
+                        sync_toggle_targets_from_state(hwnd, ctx);
                         update_tray_tooltip(hwnd, ctx);
                     }
                 }
@@ -1691,6 +2162,22 @@ unsafe extern "system" fn wndproc(
             }
             0
         }
+        WM_KEYDOWN => {
+            // Escape closes the Remote Power warning modal cleanly.
+            if wparam == 0x1B {
+                if let Some(m) = UI_STATE.get() {
+                    if let Ok(mut g) = m.lock() {
+                        if let Some(ctx) = g.as_mut() {
+                            if ctx.power_modal_open {
+                                ctx.power_modal_open = false;
+                                InvalidateRect(hwnd, std::ptr::null(), 0);
+                            }
+                        }
+                    }
+                }
+            }
+            0
+        }
         WM_MOUSEMOVE => {
             let x = (lparam & 0xFFFF) as i16 as f32;
             let y = ((lparam >> 16) & 0xFFFF) as i16 as f32;
@@ -1698,7 +2185,7 @@ unsafe extern "system" fn wndproc(
             if let Some(m) = UI_STATE.get() {
                 if let Ok(mut g) = m.lock() {
                     if let Some(ctx) = g.as_mut() {
-                        if ctx.dragging_scroll && ctx.log_max_scroll > 0.0 {
+                        if ctx.dragging_scroll && ctx.log_max_scroll > 0.0 && ctx.log_expanded {
                             let dy = y - ctx.scroll_drag_start_y;
                             let track_h = ctx.log_rect.3.max(1.0);
                             let ratio = dy / track_h;
@@ -1709,7 +2196,8 @@ unsafe extern "system" fn wndproc(
                         } else {
                             let h = find_hit(&ctx.hits, x, y);
                             if h != ctx.hovered {
-                                ctx.hovered = h;
+                                let cur_press = ctx.pressed;
+                                update_hover_press_springs(hwnd, ctx, h, cur_press);
                                 need_repaint = true;
                             }
                             let cur_id = if h.is_some() { IDC_HAND } else { IDC_ARROW };
@@ -1735,7 +2223,8 @@ unsafe extern "system" fn wndproc(
                             ctx.scroll_drag_start_y = y;
                             ctx.scroll_drag_start_val = ctx.log_scroll;
                         }
-                        ctx.pressed = h;
+                        let cur_hover = ctx.hovered;
+                        update_hover_press_springs(hwnd, ctx, cur_hover, h);
                     }
                 }
             }
@@ -1749,8 +2238,9 @@ unsafe extern "system" fn wndproc(
                 if let Ok(mut g) = m.lock() {
                     if let Some(ctx) = g.as_mut() {
                         ctx.dragging_scroll = false;
-                        let was = ctx.pressed.take();
+                        let was = ctx.pressed;
                         let now_hit = find_hit(&ctx.hits, x, y);
+                        update_hover_press_springs(hwnd, ctx, now_hit, None);
                         if let Some(id) = was {
                             if now_hit == Some(id) {
                                 handle_click(hwnd, ctx, id);
@@ -1767,8 +2257,10 @@ unsafe extern "system" fn wndproc(
             if let Some(m) = UI_STATE.get() {
                 if let Ok(mut g) = m.lock() {
                     if let Some(ctx) = g.as_mut() {
-                        let step = (-delta / 120.0) * 48.0 * ctx.scale;
-                        ctx.log_scroll = (ctx.log_scroll + step).clamp(0.0, ctx.log_max_scroll);
+                        if ctx.log_expanded && ctx.log_max_scroll > 0.0 {
+                            let step = (-delta / 120.0) * 48.0 * ctx.scale;
+                            ctx.log_scroll = (ctx.log_scroll + step).clamp(0.0, ctx.log_max_scroll);
+                        }
                     }
                 }
             }
@@ -1798,11 +2290,12 @@ unsafe extern "system" fn wndproc(
         }
         WM_CLOSE => {
             // Close button (X) hides to system tray instead of exiting!
-            // Release offscreen surface & glyph cache to keep idle RAM low.
+            // Kill animation timer & release offscreen surface so idle RAM/CPU stay near zero.
             ShowWindow(hwnd, SW_HIDE);
             if let Some(m) = UI_STATE.get() {
                 if let Ok(mut g) = m.lock() {
                     if let Some(ctx) = g.as_mut() {
+                        stop_anim_timer(hwnd, ctx);
                         if !ctx.hbm.is_null() {
                             DeleteObject(ctx.hbm as _);
                             ctx.hbm = std::ptr::null_mut();
@@ -1825,6 +2318,7 @@ unsafe extern "system" fn wndproc(
             if let Some(m) = UI_STATE.get() {
                 if let Ok(mut g) = m.lock() {
                     if let Some(ctx) = g.as_mut() {
+                        stop_anim_timer(hwnd, ctx);
                         remove_tray_icon(hwnd, ctx);
                         if !ctx.hbm.is_null() {
                             DeleteObject(ctx.hbm as _);
@@ -1867,19 +2361,38 @@ pub fn create_dashboard_window(state: Arc<AppState>) -> HWND {
     let icon_small = load_icon_from_ico_bytes(ICON_ICO_BYTES, 16);
 
     let (sw, sh) = screen_size();
-    let init_w = 980.min(sw - 60);
-    let init_h = 740.min(sh - 80);
+    let init_w = 940.min(sw - 60);
+    let init_h = 660.min(sh - 80);
+
+    // Pre-seed toggle spring positions from saved state so nothing jumps on first frame.
+    let mut toggle_anims = HashMap::new();
+    for key in ["screen_sharing", "screen_control", "files", "apps", "device", "power", "shell"] {
+        let on = state.perm(key);
+        toggle_anims.insert(
+            HitId::Perm(key),
+            SpringVal::new(if on { 1.0 } else { 0.0 }, TOGGLE_OMEGA, TOGGLE_ZETA),
+        );
+    }
+    let autostart = state.cfg.lock().unwrap().autostart_bridge;
+    toggle_anims.insert(
+        HitId::Autostart,
+        SpringVal::new(if autostart { 1.0 } else { 0.0 }, TOGGLE_OMEGA, TOGGLE_ZETA),
+    );
 
     let _ = UI_STATE.set(std::sync::Mutex::new(Some(UiCtx {
         state: state.clone(),
         fonts,
         glyph_cache: HashMap::new(),
         hits: Vec::new(),
+        hit_anims: HashMap::new(),
+        toggle_anims,
         hovered: None,
         pressed: None,
         scale: 1.0,
         win_w: init_w,
         win_h: init_h,
+        log_expanded: false, // Always start collapsed
+        log_anim: SpringVal::new(0.0, PANEL_CLOSE_OMEGA, PANEL_CLOSE_ZETA),
         log_scroll: 0.0,
         log_max_scroll: 0.0,
         log_rect: (0.0, 0.0, 0.0, 0.0),
@@ -1888,6 +2401,9 @@ pub fn create_dashboard_window(state: Arc<AppState>) -> HWND {
         scroll_drag_start_val: 0.0,
         power_modal_open: false,
         toast: None,
+        timer_active: false,
+        last_anim_tick: Instant::now(),
+        frame_nonclient_h: 39,
         icon_big,
         icon_small,
         tray_added: false,
@@ -1946,8 +2462,17 @@ pub fn create_dashboard_window(state: Arc<AppState>) -> HWND {
             enable_glass_blur(hwnd);
             let dpi = GetDpiForWindow(hwnd);
             let scale = if dpi > 0 { dpi as f32 / 96.0 } else { 1.0 };
-            let target_w = ((920.0 * scale) as i32).min(sw - 60);
-            let target_h = ((720.0 * scale) as i32).min(sh - 80);
+
+            // Measure actual non-client frame height & width so client area is exact at any DPI.
+            let mut wr: RECT = std::mem::zeroed();
+            let mut cr: RECT = std::mem::zeroed();
+            GetWindowRect(hwnd, &mut wr);
+            GetClientRect(hwnd, &mut cr);
+            let nc_w = ((wr.right - wr.left) - (cr.right - cr.left)).max(0);
+            let nc_h = ((wr.bottom - wr.top) - (cr.bottom - cr.top)).max(0);
+
+            let target_w = ((BASE_CLIENT_W * scale).round() as i32 + nc_w).min(sw - 40);
+            let target_h = ((BASE_COLLAPSED_CLIENT_H * scale).round() as i32 + nc_h).min(sh - 48);
             let tx = ((sw - target_w) / 2).max(0);
             let ty = ((sh - target_h) / 2).max(0);
             SetWindowPos(hwnd, HWND_TOP, tx, ty, target_w, target_h, 0);
@@ -1957,6 +2482,7 @@ pub fn create_dashboard_window(state: Arc<AppState>) -> HWND {
                 if let Ok(mut g) = m.lock() {
                     if let Some(ctx) = g.as_mut() {
                         ctx.scale = scale;
+                        ctx.frame_nonclient_h = nc_h;
                         let mut rc: RECT = std::mem::zeroed();
                         GetClientRect(hwnd, &mut rc);
                         ctx.win_w = (rc.right - rc.left).max(1);
@@ -1965,9 +2491,6 @@ pub fn create_dashboard_window(state: Arc<AppState>) -> HWND {
                     }
                 }
             }
-            // Check window rect debug
-            let mut wr: RECT = std::mem::zeroed();
-            GetWindowRect(hwnd, &mut wr);
             ShowWindow(hwnd, SW_SHOW);
             InvalidateRect(hwnd, std::ptr::null(), 0);
         }
