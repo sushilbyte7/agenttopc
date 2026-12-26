@@ -1253,9 +1253,11 @@ unsafe extern "system" fn pill_wndproc(
                             let dy = pt.y - ctx.drag_start_pt.1;
                             if ctx.drag_moved || dx.abs() + dy.abs() >= 4 {
                                 ctx.drag_moved = true;
-                                let (sw, sh) = screen_size();
-                                let nx = (ctx.drag_start_win.0 + dx).clamp(0, (sw - ctx.win_w).max(0));
-                                let ny = (ctx.drag_start_win.1 + dy).clamp(0, (sh - ctx.win_h).max(0));
+                                let (wl, wt, wr_s, wb) = work_area();
+                                let nx = (ctx.drag_start_win.0 + dx)
+                                    .clamp(wl, (wr_s - ctx.win_w).max(wl));
+                                let ny = (ctx.drag_start_win.1 + dy)
+                                    .clamp(wt, (wb - ctx.win_h).max(wt));
                                 ctx.pos_x = nx;
                                 ctx.pos_y = ny;
                                 move_to = Some((nx, ny));
