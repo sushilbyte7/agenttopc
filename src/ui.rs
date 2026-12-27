@@ -792,23 +792,51 @@ fn draw_icon_info(pm: &mut Pixmap, cx: f32, cy: f32, sz: f32, col: (u8, u8, u8, 
 }
 
 fn draw_icon_copy(pm: &mut Pixmap, cx: f32, cy: f32, sz: f32, col: (u8, u8, u8, u8), lw: f32) {
-    let s = sz * 0.42;
-    stroke_rrect(pm, cx - s * 0.42, cy - s * 0.95, s * 1.32, s * 1.42, s * 0.25, lw, col);
-    let mut pb = PathBuilder::new();
-    pb.move_to(cx - s * 0.42, cy + s * 0.48);
-    pb.line_to(cx - s * 0.9, cy + s * 0.48);
-    pb.line_to(cx - s * 0.9, cy - s * 0.52);
-    pb.line_to(cx - s * 0.42, cy - s * 0.52);
-    if let Some(p) = pb.finish() {
-        let mut paint = Paint::default();
-        paint.set_color(color(col));
-        paint.anti_alias = true;
-        let st = Stroke {
-            width: lw,
-            line_cap: LineCap::Round,
-            line_join: LineJoin::Round,
-            ..Stroke::default()
-        };
+    // Matches the copy icon on sushil.app (Lucide "copy", 24x24 viewBox, ink bounds [2..22]):
+    //   <rect width="14" height="14" x="8" y="8" rx="2" ry="2" />
+    //   <path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2" />
+    let u = sz / 20.0;
+    let px = |vx: f32| cx + (vx - 12.0) * u;
+    let py = |vy: f32| cy + (vy - 12.0) * u;
+
+    let mut paint = Paint::default();
+    paint.set_color(color(col));
+    paint.anti_alias = true;
+    let st = Stroke {
+        width: lw,
+        line_cap: LineCap::Round,
+        line_join: LineJoin::Round,
+        ..Stroke::default()
+    };
+
+    // Foreground rounded square: x=8, y=8, w=14, h=14, rx=2, ry=2 (centered on path stroke)
+    let (x0, y0, x1, y1) = (px(8.0), py(8.0), px(22.0), py(22.0));
+    let r = 2.0 * u;
+    let k = 0.5522848 * r;
+    let mut front = PathBuilder::new();
+    front.move_to(x0 + r, y0);
+    front.line_to(x1 - r, y0);
+    front.cubic_to(x1 - r + k, y0, x1, y0 + r - k, x1, y0 + r);
+    front.line_to(x1, y1 - r);
+    front.cubic_to(x1, y1 - r + k, x1 - r + k, y1, x1 - r, y1);
+    front.line_to(x0 + r, y1);
+    front.cubic_to(x0 + r - k, y1, x0, y1 - r + k, x0, y1 - r);
+    front.line_to(x0, y0 + r);
+    front.cubic_to(x0, y0 + r - k, x0 + r - k, y0, x0 + r, y0);
+    front.close();
+    if let Some(p) = front.finish() {
+        pm.stroke_path(&p, &paint, &st, Transform::identity(), None);
+    }
+
+    // Background offset rounded corner edges
+    let mut back = PathBuilder::new();
+    back.move_to(px(4.0), py(16.0));
+    back.cubic_to(px(2.9), py(16.0), px(2.0), py(15.1), px(2.0), py(14.0));
+    back.line_to(px(2.0), py(4.0));
+    back.cubic_to(px(2.0), py(2.9), px(2.9), py(2.0), px(4.0), py(2.0));
+    back.line_to(px(14.0), py(2.0));
+    back.cubic_to(px(15.1), py(2.0), px(16.0), py(2.9), px(16.0), py(4.0));
+    if let Some(p) = back.finish() {
         pm.stroke_path(&p, &paint, &st, Transform::identity(), None);
     }
 }
