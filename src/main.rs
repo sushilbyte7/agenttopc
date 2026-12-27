@@ -108,6 +108,34 @@ fn main() {
     // Cache local/Tailscale IPs immediately on startup (never spawn ipconfig in WM_PAINT)
     *state.cached_ips.lock().unwrap() = win32::local_ips();
 
+    // Auto-refresh IPs in background so Wi-Fi / Tailscale / sleep-wake changes show up without restart.
+    {
+        let st_ip = state.clone();
+        thread::spawn(move || {
+            while !st_ip.quitting.load(Ordering::SeqCst) {
+                for _ in 0..10 {
+                    if st_ip.quitting.load(Ordering::SeqCst) {
+                        return;
+                    }
+                    thread::sleep(std::time::Duration::from_millis(500));
+                }
+                let fresh = win32::local_ips();
+                let changed = {
+                    let mut cur = st_ip.cached_ips.lock().unwrap();
+                    if *cur != fresh {
+                        *cur = fresh;
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if changed {
+                    st_ip.notify_ui(state::WM_APP_REFRESH);
+                }
+            }
+        });
+    }
+
     // Start HTTP bridge server FIRST (so bridge is always reachable)
     match server::start_server(state.clone()) {
         Ok(msg) => state.log(format!("Bridge ready: {}", msg)),

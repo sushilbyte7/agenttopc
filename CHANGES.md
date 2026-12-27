@@ -1,5 +1,22 @@
 # Changelog
 
+## v1.2.0
+
+Replaced the Python app with the native Rust desktop app at the repo root.
+
+- Three-page sidebar UI (`General`, `Permissions`, `About`) with deep-black glass palette, bundled Space Grotesk + Inter fonts, masked pairing code (`******`) with copy/reveal tooltips, folder picker, and compact floating pill that expands upward near the taskbar.
+- **Per-user installer** (`MuseConnect-Setup.exe`): strictly per-user (no admin override prompt), removes autostart Run entry on uninstall, keeps config and approved folder.
+- **Auto-refreshing IPs**: Local and Tailscale addresses update automatically when Wi-Fi changes, Tailscale turns on later, or the PC wakes from sleep.
+- **File access hardening**: `files.list` now shows subfolders (`isDir`, `type: "folder"`); blocks Windows reserved device names (`CON`, `NUL`, `AUX`, `PRN`, `COM1-9`, `LPT1-9`) and NTFS alternate data streams (`:`).
+- **Pause everywhere**: dashboard **Pause** button works even when Screen Sharing is Off; Pause blocks **all** agent actions (screen, click, type, files, shell, apps, device, power) without changing permission toggles.
+- **Emergency disconnect**: turns all 7 permissions Off, stops the server and drops sockets immediately, and rotates the pairing code.
+- **Allowlisted `apps.open`**: Start Menu `.lnk`/`.url` shortcuts only; rejects arbitrary executables and shell metacharacters.
+- **Hardened `shell.exec`**: concurrent stdout/stderr pipe draining, 20 KB output cap with explicit truncation marker and byte count, timeout with full process-tree kill.
+- **No persistent activity log**: session-only in-memory log; deletes any legacy `activity-log.txt` on startup, exit, and kill switch.
+- **Single-instance guard**: focuses existing dashboard instead of starting a second copy.
+- **Self-update** from the **About** page and `"Made with love by Sushil"` footer.
+- Removed Python version (`desktop/` and `mcp/`).
+
 ## v1.1.0
 
 - Redesigned black-and-grey dashboard with Space Grotesk + Inter fonts (bundled privately).

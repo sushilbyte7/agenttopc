@@ -40,10 +40,10 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 
 // Bundled fonts (single standalone EXE, zero external files)
 pub(crate) static FONT_DISPLAY_BYTES: &[u8] =
-    include_bytes!("../../desktop/fonts/SpaceGrotesk-Bold.ttf");
-pub(crate) static FONT_BODY_BYTES: &[u8] = include_bytes!("../../desktop/fonts/Inter-Regular.ttf");
-pub(crate) static FONT_BODY_BOLD_BYTES: &[u8] = include_bytes!("../../desktop/fonts/Inter-Bold.ttf");
-static ICON_ICO_BYTES: &[u8] = include_bytes!("../../desktop/icon.ico");
+    include_bytes!("../assets/fonts/SpaceGrotesk-Bold.ttf");
+pub(crate) static FONT_BODY_BYTES: &[u8] = include_bytes!("../assets/fonts/Inter-Regular.ttf");
+pub(crate) static FONT_BODY_BOLD_BYTES: &[u8] = include_bytes!("../assets/fonts/Inter-Bold.ttf");
+static ICON_ICO_BYTES: &[u8] = include_bytes!("../assets/icon.ico");
 
 const WM_TRAY_ICON: u32 = 0x8000 + 50;
 const TRAY_ID: u32 = 1;
@@ -1494,20 +1494,14 @@ fn render_page_content(ctx: &mut UiCtx, cw: u32, ch: u32, s: f32, main_x_abs: f3
                 pb_w,
                 36.0 * s,
                 10.0 * s,
-                if !sharing_on && !paused {
-                    "Resume"
-                } else if paused {
-                    "Resume"
-                } else {
-                    "Pause"
-                },
+                if paused { "Resume" } else { "Pause" },
                 12.5 * s,
                 if paused { MINT } else { SECONDARY },
                 if paused { MINT_HOVER } else { SECONDARY_HOVER },
                 if paused { MINT_PRESS } else { SECONDARY_PRESS },
                 if paused { MINT_INK } else { TEXT_PRIMARY },
                 if paused { Some(MINT) } else { Some(SECONDARY_BORDER) },
-                paused || sharing_on,
+                true,
             );
             y += sh_h + 10.0 * s;
 
@@ -2361,10 +2355,8 @@ fn handle_click(hwnd: HWND, ctx: &mut UiCtx, id: HitId) {
         }
         HitId::PauseResume => {
             let paused = ctx.state.sharing_paused.load(Ordering::SeqCst);
-            if ctx.state.perm("screen_sharing") || paused {
-                ctx.state.set_sharing_paused(!paused, "dashboard button");
-                update_tray_tooltip(hwnd, ctx);
-            }
+            ctx.state.set_sharing_paused(!paused, "dashboard button");
+            update_tray_tooltip(hwnd, ctx);
         }
         HitId::Autostart => {
             let cur = ctx.state.cfg.lock().unwrap().autostart_bridge;
@@ -2825,6 +2817,28 @@ unsafe extern "system" fn wndproc(
             }
             InvalidateRect(hwnd, std::ptr::null(), 0);
             0
+        }
+        0x0218 /* WM_POWERBROADCAST */ => {
+            // Refresh Local/Tailscale IPs promptly after wake from sleep/hibernate
+            if wparam == 0x0012 || wparam == 0x0007 {
+                if let Some(m) = UI_STATE.get() {
+                    if let Ok(g) = m.lock() {
+                        if let Some(ctx) = g.as_ref() {
+                            let st = ctx.state.clone();
+                            std::thread::spawn(move || {
+                                let fresh = crate::win32::local_ips();
+                                let mut cur = st.cached_ips.lock().unwrap();
+                                if *cur != fresh {
+                                    *cur = fresh;
+                                    drop(cur);
+                                    st.notify_ui(WM_APP_REFRESH);
+                                }
+                            });
+                        }
+                    }
+                }
+            }
+            DefWindowProcW(hwnd, msg, wparam, lparam)
         }
         WM_PAINT => {
             if let Some(m) = UI_STATE.get() {

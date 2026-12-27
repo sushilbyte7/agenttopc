@@ -1,60 +1,66 @@
 # Security — read this before running Muse Connect
 
-Muse Connect gives an AI client **remote control of your PC**: it can see
-the screen, click, type, open apps, read and write approved files, shut the
-PC down, and — only if you enable it — run shell commands. Treat the pairing
-code like a password to the device.
+Muse Connect gives a paired AI client **remote control of your PC** within
+only the permissions you enable. Treat the pairing code like a password to
+your device.
 
 ## Rules for safe use
 
-1. **Never expose port 8765 to the public internet.** No port forwarding, no
-   public tunnel without authentication in front of it. The bridge speaks
-   plain HTTP (no TLS) and the pairing code is only 6 digits — on the open
-   internet that is brute-forceable, even with rate limiting.
-2. **Use a private network.** Same Wi-Fi, or a mesh VPN such as Tailscale,
-   where only your own devices can reach the bridge. Tailscale Serve adds
-   HTTPS inside your tailnet (see desktop/README.md).
-3. **Keep screen control and screen sharing OFF** until you actually want
-   the AI to act. They default to OFF; leave them that way.
-4. **Keep Shell Commands OFF** unless you fully trust the AI client. With
-   `shell.exec` enabled, anyone holding the pairing code can run arbitrary
-   commands as you. It defaults to OFF in v1.0.0.
-5. **Use Pause Screen Share** when you open something private while the AI
-   is connected. While paused, no screen image leaves the PC, and the AI
-   cannot unpause — only the Resume button on this PC can.
-6. **Watch the border.** The rainbow border means screen control is live.
-   If you see it when you did not expect it, hit emergency disconnect.
-7. **Regenerate the pairing code** if it was ever shared in a screenshot,
-   chat, video, or stream. Emergency disconnect also regenerates it. The
-   code is stored in `%APPDATA%\UniversalBridge\bridge_config.json` and
-   otherwise survives restarts and reinstalls.
-8. **Only approve a files folder you are comfortable sharing.** File access
-   (including `files.write`) is limited to that folder, but everything in it
-   is readable and writable by whoever holds the code.
-9. **Remote shutdown** needs the pairing code and the Remote Power
-   permission; it runs with a cancellable delay (30 seconds by default).
+1. **Never expose port 8765 to the public internet.** The bridge speaks
+   plain HTTP (no TLS) and uses a 6-digit pairing code — always use it over
+   a private network such as Tailscale or a trusted home LAN.
+2. **All permissions start OFF.** Turn on only the switches your current
+   task needs, and turn them off right after.
+3. **Keep Shell Commands and Remote Power OFF** unless you fully trust the
+   connected AI client. Remote Power shows a confirmation popup before
+   enabling and schedules a cancellable shutdown delay (30 seconds default).
+4. **Use Pause anytime.** Pausing blocks **every** agent action (screen,
+   click, type, files, shell, apps, device, and power) while keeping your
+   settings unchanged. The AI cannot resume — only you can.
+5. **Use Emergency disconnect** if anything looks wrong. It turns all 7
+   permissions OFF, stops the HTTP server, drops connections, and rotates
+   the pairing code immediately.
+6. **Kill switch `Ctrl+Alt+K`** closes the app completely from anywhere in
+   Windows.
+7. **Approve only a folder you are comfortable sharing.** File access is
+   confined to that folder (traversal, absolute paths, drive prefixes,
+   reserved Windows device names, and NTFS alternate data streams are
+   blocked).
+8. **Regenerate the pairing code** if it is ever exposed. Your config is
+   stored at `%APPDATA%\MuseConnect\bridge_config.json`.
 
-## Protections
+## Protections in v1.2.0
 
-- Permission toggles enforced server-side (`403` when off), including the
-  new default-OFF shell permission.
-- Pause Screen Share enforced server-side for every image path
-  (`screen.frame`, `screen.frame_region`, `screen.screenshot`, `/stream`).
-- Constant-time pairing-code comparison, and per-IP rate limiting: 10 failed
-  codes within 60 seconds blocks that IP for 60 seconds (`429`).
-- File tools confined to the approved folder (traversal blocked, 1 MB cap);
-  `shell.exec` runs in that folder with a timeout and capped output.
-- The activity log records tool names, character counts, and `shell.exec`
-  commands — never typed text, file contents, or command output.
+- **Fail-closed enforcement** at every action boundary (checked on entry
+  and immediately before each side effect, including per-step inside
+  `screen.actions` batches).
+- **Constant-time token comparison** and per-IP rate limiting: 10 failed
+  attempts within 60 seconds blocks that IP for 60 seconds (`429`).
+- **Allowlisted `apps.open`**: only Start Menu `.lnk`/`.url` shortcuts
+  returned by `scan_apps()`, rejecting arbitrary executables, scripts, and
+  shell metacharacters.
+- **No persistent activity log**: activity is kept in memory for the
+  current session only; any legacy `activity-log.txt` is deleted on
+  startup, clean exit, and kill switch.
+- **Safe `shell.exec`**: concurrent stdout/stderr draining (no 64 KB
+  deadlock), 20 KB output cap with explicit truncation marker and byte
+  count, timeout enforcement, and full process-tree termination.
+- **Single-instance guard**: prevents duplicate tray icons, pills, or
+  competing servers.
+- **Per-user installer**: no admin privileges required; uninstall removes
+  the autostart Run entry while preserving your config and approved folder.
 
-## Known prototype limitations
+## Known limitations
 
-- 6-digit pairing code, even with rate limiting, is prototype-grade.
-- Plain HTTP, no TLS (use Tailscale Serve for HTTPS on your tailnet).
-- Windows EXE is unsigned (SmartScreen will warn).
-- Primary monitor only; admin windows need the agent run as administrator.
+- 6-digit pairing code, even with rate limiting, is intended for private
+  networks only.
+- Plain HTTP (no built-in TLS — use Tailscale inside your private tailnet).
+- Windows EXE and installer are unsigned (SmartScreen will warn).
+- Self-update verifies file size and PE header (`MZ`), not yet a
+  cryptographic signature or SHA-256 checksum.
+- Primary monitor only; elevated/admin windows block non-elevated input.
 
 ## Reporting a problem
 
-Open an issue on this repository — without including your pairing
-code, IP addresses, or screenshots that show them.
+Open an issue on this repository without including your pairing code, IP
+addresses, or screenshots that show them.

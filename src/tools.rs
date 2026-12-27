@@ -206,6 +206,52 @@ fn is_disallowed_absolute_or_drive_rel(raw: &str) -> bool {
     Path::new(raw).is_absolute()
 }
 
+fn is_reserved_windows_name(segment: &str) -> bool {
+    let trimmed = segment.trim_end_matches(['.', ' ']);
+    if trimmed.is_empty() {
+        return false;
+    }
+    let stem = trimmed.split('.').next().unwrap_or(trimmed);
+    let upper = stem.to_ascii_uppercase();
+    matches!(
+        upper.as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    )
+}
+
+fn has_blocked_segment(raw: &str) -> Option<&'static str> {
+    for seg in raw.split(['/', '\\']) {
+        if seg.contains(':') {
+            return Some("NTFS alternate data streams are blocked: ':' is not allowed in paths");
+        }
+        if is_reserved_windows_name(seg) {
+            return Some("reserved Windows device name is blocked");
+        }
+    }
+    None
+}
+
 fn safe_approved_path(state: &AppState, name: &str, allow_root: bool) -> Result<PathBuf, ToolError> {
     let folder = PathBuf::from(state.approved_folder());
     fs::create_dir_all(&folder)
@@ -216,6 +262,9 @@ fn safe_approved_path(state: &AppState, name: &str, allow_root: bool) -> Result<
         return Err(ToolError::Permission(
             "path outside approved folder is blocked: use a relative path inside the approved folder".to_string(),
         ));
+    }
+    if let Some(msg) = has_blocked_segment(name) {
+        return Err(ToolError::Permission(msg.to_string()));
     }
 
     // Normalize both '/' and '\' separators cleanly for Windows.
@@ -463,23 +512,44 @@ fn call_tool_impl(state: &Arc<AppState>, name: &str, args: &Value) -> Result<Val
         }
 
         "files.list" => {
-            let folder = state.approved_folder();
-            let mut files = Vec::new();
-            let entries = fs::read_dir(&folder).map_err(|e| ToolError::Internal(e.to_string()))?;
-            let mut items: Vec<(String, u64)> = Vec::new();
+            let opt_sub = args
+                .get("path")
+                .and_then(|v| v.as_str())
+                .or_else(|| args.get("name").and_then(|v| v.as_str()))
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty());
+            let dir_path = match opt_sub {
+                Some(sub) => safe_approved_path(state, sub, true)?,
+                None => PathBuf::from(state.approved_folder()),
+            };
+            let folder = clean_display_path(&dir_path);
+            let mut items: Vec<(bool, String, u64)> = Vec::new();
+            let entries = fs::read_dir(&dir_path).map_err(|e| ToolError::Internal(e.to_string()))?;
             for entry in entries.flatten() {
                 if let Ok(meta) = entry.metadata() {
-                    if meta.is_file() {
+                    let is_dir = meta.is_dir();
+                    if is_dir || meta.is_file() {
                         items.push((
+                            is_dir,
                             entry.file_name().to_string_lossy().to_string(),
-                            meta.len(),
+                            if is_dir { 0 } else { meta.len() },
                         ));
                     }
                 }
             }
-            items.sort_by(|a, b| a.0.cmp(&b.0));
-            for (n, sz) in items {
-                files.push(json!({ "name": n, "sizeBytes": sz }));
+            // Sort folders first, then files, case-insensitively.
+            items.sort_by(|a, b| {
+                b.0.cmp(&a.0)
+                    .then_with(|| a.1.to_lowercase().cmp(&b.1.to_lowercase()))
+            });
+            let mut files = Vec::new();
+            for (is_dir, n, sz) in items {
+                files.push(json!({
+                    "name": n,
+                    "sizeBytes": sz,
+                    "isDir": is_dir,
+                    "type": if is_dir { "folder" } else { "file" }
+                }));
             }
             Ok(json!({ "folder": folder, "files": files }))
         }
@@ -1085,5 +1155,29 @@ mod tests {
         assert!(!has_shell_metachar(
             r"C:\ProgramData\Microsoft\Windows\Start Menu\Programs\Accessories\Notepad.lnk"
         ));
+    }
+
+    #[test]
+    fn rejects_reserved_names_and_ads() {
+        use super::has_blocked_segment;
+        for bad in [
+            "CON",
+            "con.txt",
+            "NUL",
+            "aux.log",
+            "PRN",
+            "COM1",
+            "com9.dat",
+            "LPT1",
+            "lpt9.txt",
+            "sub/nul.txt",
+            "file.txt:stream",
+            "sub/a:b",
+        ] {
+            assert!(has_blocked_segment(bad).is_some(), "should block {}", bad);
+        }
+        for good in ["notes.txt", "console.txt", "sub/my_file.md", "report.2026.csv"] {
+            assert!(has_blocked_segment(good).is_none(), "should allow {}", good);
+        }
     }
 }

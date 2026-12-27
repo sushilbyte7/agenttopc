@@ -3,7 +3,7 @@
 ; and approved files (%USERPROFILE%\MuseConnectFiles) on uninstall.
 
 #define MyAppName "Muse Connect"
-#define MyAppVersion "1.1.0"
+#define MyAppVersion "1.2.0"
 #define MyAppPublisher "Muse Connect"
 #define MyAppURL "https://github.com/sushilbyte7/muse-connect"
 #define MyAppExeName "MuseConnect.exe"
@@ -19,10 +19,9 @@ DefaultDirName={localappdata}\Programs\MuseConnect
 DefaultGroupName={#MyAppName}
 DisableProgramGroupPage=yes
 PrivilegesRequired=lowest
-PrivilegesRequiredOverridesAllowed=dialog
 OutputDir=.
 OutputBaseFilename=MuseConnect-Setup
-SetupIconFile=..\..\desktop\icon.ico
+SetupIconFile=..\assets\icon.ico
 UninstallDisplayIcon={app}\{#MyAppExeName}
 Compression=lzma2
 SolidCompression=yes
@@ -46,7 +45,7 @@ Name: "desktopicon"; Description: "Create a desktop shortcut"; GroupDescription:
 
 [Files]
 Source: "..\target\release\{#MyAppExeName}"; DestDir: "{app}"; Flags: ignoreversion
-Source: "..\..\desktop\icon.ico"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\assets\icon.ico"; DestDir: "{app}"; Flags: ignoreversion
 
 [Icons]
 Name: "{userprograms}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; IconFilename: "{app}\icon.ico"
@@ -54,3 +53,22 @@ Name: "{userdesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; IconFilen
 
 [Run]
 Filename: "{app}\{#MyAppExeName}"; Description: "{cm:LaunchProgram,{#StringChange(MyAppName, '&', '&&')}}"; Flags: nowait postinstall skipifsilent
+
+[UninstallRun]
+Filename: "{sys}\reg.exe"; Parameters: "delete ""HKCU\Software\Microsoft\Windows\CurrentVersion\Run"" /v MuseConnectAgent /f"; Flags: runhidden; RunOnceId: "RemoveMuseConnectAutostart"
+Filename: "{sys}\reg.exe"; Parameters: "delete ""HKCU\Software\Microsoft\Windows\CurrentVersion\Run"" /v UniversalBridgeAgent /f"; Flags: runhidden; RunOnceId: "RemoveLegacyAutostart"
+
+[Code]
+procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
+begin
+  if CurUninstallStep = usUninstall then
+  begin
+    RegDeleteValue(HKEY_CURRENT_USER, 'Software\Microsoft\Windows\CurrentVersion\Run', 'MuseConnectAgent');
+    RegDeleteValue(HKEY_CURRENT_USER, 'Software\Microsoft\Windows\CurrentVersion\Run', 'UniversalBridgeAgent');
+    if IsWin64 then
+    begin
+      RegDeleteValue(HKCU64, 'Software\Microsoft\Windows\CurrentVersion\Run', 'MuseConnectAgent');
+      RegDeleteValue(HKCU64, 'Software\Microsoft\Windows\CurrentVersion\Run', 'UniversalBridgeAgent');
+    end;
+  end;
+end;
