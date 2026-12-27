@@ -32,11 +32,11 @@ pub fn tools_list() -> Value {
         {"name": "files.list", "permission": "files",
          "description": "List files in the approved folder only."},
         {"name": "files.read", "permission": "files",
-         "description": "Read a text file from the approved folder. Args: {name}. Traversal blocked, 1MB limit."},
+         "description": "Read a text file from the approved folder. Args: {name} (alias: {path}). Traversal blocked, 1MB limit."},
         {"name": "files.write", "permission": "files",
-         "description": "Write a text file in the approved folder only. Args: {name, content}. Traversal blocked, 1MB limit, creates parent folders."},
+         "description": "Write a text file in the approved folder only. Args: {name, content} (alias: {path}). Traversal blocked, 1MB limit, creates parent folders."},
         {"name": "files.mkdir", "permission": "files",
-         "description": "Create a folder inside the approved folder. Args: {name}. Traversal blocked."},
+         "description": "Create a folder inside the approved folder. Args: {name} (alias: {path}). Traversal blocked."},
         {"name": "shell.exec", "permission": "shell",
          "description": "DANGEROUS, default OFF: run a shell command on this PC. Args: {command, timeoutSeconds 1-120 default 30}. Runs in the approved folder; returns exit code + capped stdout/stderr."},
         {"name": "apps.list", "permission": "apps",
@@ -150,6 +150,35 @@ fn get_bool(args: &Value, key: &str, default: bool) -> bool {
     args.get(key).and_then(|v| v.as_bool()).unwrap_or(default)
 }
 
+fn get_file_arg(args: &Value) -> Result<String, ToolError> {
+    let raw = args
+        .get("name")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            args.get("path")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.trim().is_empty())
+        })
+        .unwrap_or("");
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(ToolError::BadRequest(
+            "missing required argument: 'name' (or 'path')".to_string(),
+        ));
+    }
+    Ok(trimmed.to_string())
+}
+
+fn clean_display_path(p: &Path) -> String {
+    let s = p.to_string_lossy();
+    if let Some(rest) = s.strip_prefix(r"\\?\") {
+        rest.to_string()
+    } else {
+        s.to_string()
+    }
+}
+
 fn normalize_lexical(path: &Path) -> PathBuf {
     let mut out = PathBuf::new();
     for c in path.components() {
@@ -164,45 +193,73 @@ fn normalize_lexical(path: &Path) -> PathBuf {
     out
 }
 
-fn safe_approved_path(state: &AppState, name: &str) -> Result<PathBuf, ToolError> {
+fn is_disallowed_absolute_or_drive_rel(raw: &str) -> bool {
+    if raw.starts_with('/') || raw.starts_with('\\') {
+        return true;
+    }
+    // Block Windows drive prefixes like "C:\foo" or "C:foo"
+    let b = raw.as_bytes();
+    if b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':' {
+        return true;
+    }
+    Path::new(raw).is_absolute()
+}
+
+fn safe_approved_path(state: &AppState, name: &str, allow_root: bool) -> Result<PathBuf, ToolError> {
     let folder = PathBuf::from(state.approved_folder());
+    fs::create_dir_all(&folder)
+        .map_err(|e| ToolError::Internal(format!("could not create approved folder: {}", e)))?;
     let base_canon = fs::canonicalize(&folder).unwrap_or_else(|_| normalize_lexical(&folder));
-    let raw = Path::new(name);
-    if raw.is_absolute() {
+
+    if is_disallowed_absolute_or_drive_rel(name) {
         return Err(ToolError::Permission(
-            "path traversal blocked: approved folder only".to_string(),
+            "path outside approved folder is blocked: use a relative path inside the approved folder".to_string(),
         ));
     }
-    let joined = normalize_lexical(&base_canon.join(raw));
+
+    // Normalize both '/' and '\' separators cleanly for Windows.
+    let norm_rel = name.replace('/', "\\");
+    let joined = normalize_lexical(&base_canon.join(Path::new(&norm_rel)));
     if !joined.starts_with(&base_canon) {
         return Err(ToolError::Permission(
             "path traversal blocked: approved folder only".to_string(),
         ));
     }
-    if joined.exists() {
-        let canon = fs::canonicalize(&joined).map_err(|e| ToolError::Internal(e.to_string()))?;
+
+    let resolved = if joined.exists() {
+        let canon = fs::canonicalize(&joined)
+            .map_err(|e| ToolError::Permission(format!("cannot access path: {}", e)))?;
         if !canon.starts_with(&base_canon) {
             return Err(ToolError::Permission(
                 "path traversal blocked: approved folder only".to_string(),
             ));
         }
-        return Ok(canon);
-    }
-    // Check existing ancestor symlink escape
-    let mut anc = joined.as_path();
-    while let Some(p) = anc.parent() {
-        if p.exists() {
-            let p_canon = fs::canonicalize(p).map_err(|e| ToolError::Internal(e.to_string()))?;
-            if !p_canon.starts_with(&base_canon) {
-                return Err(ToolError::Permission(
-                    "path traversal blocked: approved folder only".to_string(),
-                ));
+        canon
+    } else {
+        // Check existing ancestor for symlink/junction escape outside approved folder
+        let mut anc = joined.as_path();
+        while let Some(p) = anc.parent() {
+            if p.exists() {
+                let p_canon = fs::canonicalize(p)
+                    .map_err(|e| ToolError::Permission(format!("cannot access path: {}", e)))?;
+                if !p_canon.starts_with(&base_canon) {
+                    return Err(ToolError::Permission(
+                        "path traversal blocked: approved folder only".to_string(),
+                    ));
+                }
+                break;
             }
-            break;
+            anc = p;
         }
-        anc = p;
+        joined
+    };
+
+    if !allow_root && resolved == base_canon {
+        return Err(ToolError::Permission(
+            "cannot read or write the approved folder itself; provide a file name inside it".to_string(),
+        ));
     }
-    Ok(joined)
+    Ok(resolved)
 }
 
 fn region_hash(x: f64, y: f64) -> Result<String, String> {
@@ -368,8 +425,18 @@ fn call_tool_impl(state: &Arc<AppState>, name: &str, args: &Value) -> Result<Val
         }
 
         "files.read" => {
-            let target = safe_approved_path(state, get_str(args, "name"))?;
-            let meta = fs::metadata(&target).map_err(|e| ToolError::Internal(e.to_string()))?;
+            let req_name = get_file_arg(args)?;
+            let target = safe_approved_path(state, &req_name, false)?;
+            if !target.exists() {
+                return Err(ToolError::BadRequest(format!("file not found: {}", req_name)));
+            }
+            let meta = fs::metadata(&target)
+                .map_err(|e| ToolError::Permission(format!("cannot read file metadata: {}", e)))?;
+            if meta.is_dir() {
+                return Err(ToolError::Permission(
+                    "target is a folder, not a file".to_string(),
+                ));
+            }
             if meta.len() > 1024 * 1024 {
                 return Err(ToolError::BadRequest("file larger than 1MB".to_string()));
             }
@@ -383,7 +450,13 @@ fn call_tool_impl(state: &Arc<AppState>, name: &str, args: &Value) -> Result<Val
         }
 
         "files.write" => {
-            let target = safe_approved_path(state, get_str(args, "name"))?;
+            let req_name = get_file_arg(args)?;
+            let target = safe_approved_path(state, &req_name, false)?;
+            if target.exists() && target.is_dir() {
+                return Err(ToolError::Permission(
+                    "cannot overwrite a folder; specify a file name".to_string(),
+                ));
+            }
             let content = get_str(args, "content");
             let data = content.as_bytes();
             if data.len() > 1024 * 1024 {
@@ -393,24 +466,27 @@ fn call_tool_impl(state: &Arc<AppState>, name: &str, args: &Value) -> Result<Val
                 fs::create_dir_all(parent).map_err(|e| ToolError::Internal(e.to_string()))?;
             }
             fs::write(&target, data).map_err(|e| ToolError::Internal(e.to_string()))?;
-            state.log(format!("files.write: {} ({} bytes)", target.display(), data.len()));
+            let display = clean_display_path(&target);
+            state.log(format!("files.write: {} ({} bytes)", display, data.len()));
             let fname = target
                 .file_name()
                 .map(|s| s.to_string_lossy().to_string())
                 .unwrap_or_default();
             Ok(json!({
-                "path": target.to_string_lossy().to_string(),
+                "path": display,
                 "name": fname,
                 "bytesWritten": data.len()
             }))
         }
 
         "files.mkdir" => {
-            let target = safe_approved_path(state, get_str(args, "name"))?;
+            let req_name = get_file_arg(args)?;
+            let target = safe_approved_path(state, &req_name, true)?;
             fs::create_dir_all(&target).map_err(|e| ToolError::Internal(e.to_string()))?;
-            state.log(format!("files.mkdir: {}", target.display()));
+            let display = clean_display_path(&target);
+            state.log(format!("files.mkdir: {}", display));
             Ok(json!({
-                "path": target.to_string_lossy().to_string(),
+                "path": display,
                 "created": true
             }))
         }

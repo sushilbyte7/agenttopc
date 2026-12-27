@@ -1257,7 +1257,7 @@ fn render_dashboard(ctx: &mut UiCtx) -> Option<Pixmap> {
         TEXT_FAINT,
     );
 
-    // Lower-left card: Start with Windows + Approved folder (borderless)
+    // Lower-left card: Start with Windows (folder path moved next to File Access)
     let opt_y = body_y + left_h + 14.0 * s;
     let opt_h = 84.0 * s;
     fill_rrect(&mut pm, pad, opt_y, left_w, opt_h, 14.0 * s, CARD_SURFACE);
@@ -1268,7 +1268,7 @@ fn render_dashboard(ctx: &mut UiCtx) -> Option<Pixmap> {
         2,
         12.5 * s,
         lp,
-        opt_y + 30.0 * s,
+        opt_y + 36.0 * s,
         "Start with Windows",
         TEXT_PRIMARY,
         0.0,
@@ -1281,7 +1281,7 @@ fn render_dashboard(ctx: &mut UiCtx) -> Option<Pixmap> {
         1,
         10.5 * s,
         lp,
-        opt_y + 48.0 * s,
+        opt_y + 56.0 * s,
         "Open in tray after sign-in",
         TEXT_DIM,
         0.0,
@@ -1298,24 +1298,11 @@ fn render_dashboard(ctx: &mut UiCtx) -> Option<Pixmap> {
         p_auto,
         HitId::Autostart,
         pad + left_w - 20.0 * s - 48.0 * s,
-        opt_y + 25.0 * s,
+        opt_y + 29.0 * s,
         48.0 * s,
         26.0 * s,
     );
     let folder = ctx.state.cfg.lock().unwrap().approved_folder.clone();
-    draw_text(
-        &mut pm,
-        &ctx.fonts,
-        &mut ctx.glyph_cache,
-        1,
-        10.0 * s,
-        lp,
-        opt_y + 70.0 * s,
-        &format!("Folder: {}", folder),
-        TEXT_FAINT,
-        0.0,
-        Some((lp, opt_y, lw, opt_h)),
-    );
 
     // Right card: Permissions + Pause/Resume (borderless soft rounded surface)
     let right_h = 404.0 * s;
@@ -1337,10 +1324,11 @@ fn render_dashboard(ctx: &mut UiCtx) -> Option<Pixmap> {
         None,
     );
 
+    let files_desc = format!("Folder: {}", folder);
     let perms: [(&'static str, &str, &str, bool); 7] = [
         ("screen_sharing", "Screen Sharing", "Live stream and frame captures", false),
         ("screen_control", "Screen Control", "Mouse, keyboard, screenshots", false),
-        ("files", "File Access", "Read/write inside approved folder only", false),
+        ("files", "File Access", &files_desc, false),
         ("apps", "App Launch", "List and open Start Menu apps", false),
         ("device", "Device Info", "Hostname, OS, memory, screen size", false),
         ("power", "Remote Power", "Shut down or cancel shutdown", false),

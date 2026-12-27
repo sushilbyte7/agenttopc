@@ -94,14 +94,59 @@ fn default_port() -> u16 {
     DEFAULT_PORT
 }
 
-fn default_approved_folder() -> String {
-    let home = std::env::var("USERPROFILE")
+const OLD_APPROVED_FOLDER_NAME: &str = "UniversalBridgeFiles";
+const NEW_APPROVED_FOLDER_NAME: &str = "MuseConnectFiles";
+const OLD_APPDATA_DIR: &str = "UniversalBridge";
+const NEW_APPDATA_DIR: &str = "MuseConnect";
+const OLD_AUTOSTART_REG_NAME: &str = "UniversalBridgeAgent";
+const NEW_AUTOSTART_REG_NAME: &str = "MuseConnectAgent";
+
+fn user_home() -> String {
+    std::env::var("USERPROFILE")
         .or_else(|_| std::env::var("HOME"))
-        .unwrap_or_else(|_| ".".to_string());
-    Path::new(&home)
-        .join("UniversalBridgeFiles")
+        .unwrap_or_else(|_| ".".to_string())
+}
+
+fn default_approved_folder() -> String {
+    Path::new(&user_home())
+        .join(NEW_APPROVED_FOLDER_NAME)
         .to_string_lossy()
         .to_string()
+}
+
+fn old_default_approved_folder() -> PathBuf {
+    Path::new(&user_home()).join(OLD_APPROVED_FOLDER_NAME)
+}
+
+/// Move all files/subfolders from `src` into `dst` without deleting user data.
+/// Never overwrites an existing file at `dst`. Removes `src` only when empty.
+fn move_dir_contents(src: &Path, dst: &Path) {
+    let _ = fs::create_dir_all(dst);
+    let Ok(entries) = fs::read_dir(src) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let from = entry.path();
+        let to = dst.join(entry.file_name());
+        if from.is_dir() {
+            move_dir_contents(&from, &to);
+            let _ = fs::remove_dir(&from);
+        } else if !to.exists() {
+            if fs::rename(&from, &to).is_err() {
+                // Cross-volume fallback: copy first, remove source only on success
+                if fs::copy(&from, &to).is_ok() {
+                    let _ = fs::remove_file(&from);
+                }
+            }
+        }
+    }
+    let _ = fs::remove_dir(src);
+}
+
+fn paths_eq_ci(a: &Path, b: &Path) -> bool {
+    a.to_string_lossy()
+        .trim_end_matches(['\\', '/'])
+        .eq_ignore_ascii_case(b.to_string_lossy().trim_end_matches(['\\', '/']))
 }
 
 impl Default for Config {
@@ -133,11 +178,23 @@ pub fn config_path() -> PathBuf {
     if let Ok(appdata) = std::env::var("APPDATA") {
         if !appdata.is_empty() {
             return PathBuf::from(appdata)
-                .join("UniversalBridge")
+                .join(NEW_APPDATA_DIR)
                 .join("bridge_config.json");
         }
     }
     exe_dir().join("bridge_config.json")
+}
+
+pub fn old_appdata_config_path() -> Option<PathBuf> {
+    let appdata = std::env::var("APPDATA").ok()?;
+    if appdata.is_empty() {
+        return None;
+    }
+    Some(
+        PathBuf::from(appdata)
+            .join(OLD_APPDATA_DIR)
+            .join("bridge_config.json"),
+    )
 }
 
 pub fn legacy_config_path() -> PathBuf {
@@ -147,19 +204,33 @@ pub fn legacy_config_path() -> PathBuf {
 pub fn load_config() -> Config {
     let path = config_path();
     let legacy = legacy_config_path();
-    // One-time migration from legacy config next to EXE to %APPDATA%\UniversalBridge
-    if path != legacy && !path.exists() && legacy.exists() {
-        if let Some(parent) = path.parent() {
-            let _ = fs::create_dir_all(parent);
+    let old_appdata = old_appdata_config_path();
+
+    // One-time config migration so pairing code & settings survive renaming:
+    // 1. Prefer old %APPDATA% config directory if new config does not exist yet.
+    // 2. Otherwise fall back to legacy config next to the EXE.
+    if !path.exists() {
+        if let Some(old_cfg) = old_appdata.as_ref().filter(|p| **p != path && p.exists()) {
+            if let Some(parent) = path.parent() {
+                let _ = fs::create_dir_all(parent);
+            }
+            let _ = fs::copy(old_cfg, &path);
+        } else if path != legacy && legacy.exists() {
+            if let Some(parent) = path.parent() {
+                let _ = fs::create_dir_all(parent);
+            }
+            let _ = fs::copy(&legacy, &path);
         }
-        let _ = fs::copy(&legacy, &path);
     }
 
     let mut cfg = Config::default();
+    let mut needs_save = false;
     if let Ok(raw) = fs::read_to_string(&path) {
         if let Ok(Value::Object(mut obj)) = serde_json::from_str::<Value>(&raw) {
             for k in LEGACY_REMOVED_KEYS {
-                obj.remove(*k);
+                if obj.remove(*k).is_some() {
+                    needs_save = true;
+                }
             }
             if let Ok(mut parsed) = serde_json::from_value::<Config>(Value::Object(obj)) {
                 for k in LEGACY_REMOVED_KEYS {
@@ -167,16 +238,38 @@ pub fn load_config() -> Config {
                 }
                 if parsed.pairing_code.is_empty() {
                     parsed.pairing_code = new_pairing_code();
+                    needs_save = true;
                 }
                 if parsed.approved_folder.is_empty() {
                     parsed.approved_folder = default_approved_folder();
+                    needs_save = true;
                 }
                 if parsed.port == 0 {
                     parsed.port = DEFAULT_PORT;
+                    needs_save = true;
                 }
                 cfg = parsed;
             }
         }
+    }
+
+    // One-time approved folder migration from old default name to MuseConnectFiles.
+    let old_folder = old_default_approved_folder();
+    let new_folder = PathBuf::from(default_approved_folder());
+    if paths_eq_ci(Path::new(&cfg.approved_folder), &old_folder) {
+        if old_folder.exists() {
+            move_dir_contents(&old_folder, &new_folder);
+        } else {
+            let _ = fs::create_dir_all(&new_folder);
+        }
+        cfg.approved_folder = new_folder.to_string_lossy().to_string();
+        needs_save = true;
+    } else if !Path::new(&cfg.approved_folder).exists() {
+        let _ = fs::create_dir_all(&cfg.approved_folder);
+    }
+
+    if needs_save || !path.exists() {
+        save_config(&cfg);
     }
     cfg
 }
@@ -211,13 +304,16 @@ pub fn ensure_windows_autostart(enabled: bool) -> Result<String, String> {
     }
 
     let subkey = wide("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
-    let value_name = wide("UniversalBridgeAgent");
+    let value_name = wide(NEW_AUTOSTART_REG_NAME);
+    let old_value_name = wide(OLD_AUTOSTART_REG_NAME);
     let mut hkey: HKEY = std::ptr::null_mut();
     unsafe {
         let rc = RegOpenKeyExW(HKEY_CURRENT_USER, subkey.as_ptr(), 0, KEY_SET_VALUE, &mut hkey);
         if rc != 0 {
             return Err(format!("RegOpenKeyExW failed: {}", rc));
         }
+        // Clean up old autostart entry name so we never leave a duplicate Run key.
+        let _ = RegDeleteValueW(hkey, old_value_name.as_ptr());
         let result = if enabled {
             let exe = std::env::current_exe()
                 .map_err(|e| e.to_string())?

@@ -36,7 +36,7 @@ See [../CHANGES.md](../CHANGES.md) for the full list.
 ## Pairing code and config
 
 - Settings and the pairing code are stored in
-  `%APPDATA%\UniversalBridge\bridge_config.json`, so they **survive
+  `%APPDATA%\MuseConnect\bridge_config.json`, so they **survive
   reinstalls, updates, and moving the folder**. A config left next to an
   older copy of the agent is copied over automatically on first run.
 - The pairing code only changes when **you** press **Regenerate** in the
@@ -63,7 +63,7 @@ A disabled permission returns `403`, enforced by the server, not just hidden
 in the UI. Only enable **Shell Commands** if you fully trust the AI client:
 anyone holding the pairing code could then run arbitrary commands as you.
 
-The approved folder is `%USERPROFILE%\UniversalBridgeFiles` by default. File
+The approved folder is `%USERPROFILE%\MuseConnectFiles` by default. File
 tools cannot escape it (path traversal is blocked), reads/writes are capped
 at 1 MB, and everything is written to the activity log in that folder.
 
