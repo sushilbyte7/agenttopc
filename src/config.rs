@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 
 pub const APP_NAME: &str = "Muse Connect";
 pub const APP_ID: &str = "MuseConnect.DesktopAgent";
-pub const VERSION: &str = "1.2.0";
+pub const VERSION: &str = "1.2.1";
 pub const DEFAULT_PORT: u16 = 8765;
 
 const LEGACY_REMOVED_KEYS: &[&str] = &["gemini_api_key", "gemini_model"];
