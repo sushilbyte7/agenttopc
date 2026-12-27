@@ -175,6 +175,265 @@ impl SpringVal {
     }
 }
 
+// Exact spring presets (stiffness k, damping c) from designbookmark.com/motion-src/shared/tokens.css
+const PC_FOLLOW: (f32, f32) = (900.0, 50.0);
+const PC_SETTLE: (f32, f32) = (280.0, 22.0);
+const PC_SOFT: (f32, f32) = (260.0, 24.0);
+const PC_TRAIL: (f32, f32) = (190.0, 19.0);
+const PC_POP: (f32, f32) = (520.0, 16.0);
+
+#[inline]
+fn pc_unit(n: f32) -> f32 {
+    n.clamp(0.0, 1.0)
+}
+
+#[inline]
+fn pc_smooth(t: f32) -> f32 {
+    let u = pc_unit(t);
+    u * u * (3.0 - 2.0 * u)
+}
+
+fn is_reduced_motion() -> bool {
+    let mut anim_on: i32 = 1;
+    unsafe {
+        // SPI_GETCLIENTAREAANIMATION (0x1042)
+        let _ = SystemParametersInfoW(0x1042, 0, &mut anim_on as *mut i32 as *mut _, 0);
+    }
+    anim_on == 0
+}
+
+#[derive(Clone, Copy)]
+struct PlugSpring {
+    x: f32,
+    v: f32,
+    t: f32,
+    k: f32,
+    c: f32,
+}
+
+impl PlugSpring {
+    fn new(x: f32, preset: (f32, f32)) -> Self {
+        Self { x, v: 0.0, t: x, k: preset.0, c: preset.1 }
+    }
+    fn tune(&mut self, preset: (f32, f32), reduced: bool) {
+        self.k = preset.0;
+        self.c = if reduced { 2.0 * preset.0.sqrt() } else { preset.1 };
+    }
+    fn snap(&mut self, v: f32) {
+        self.x = v;
+        self.t = v;
+        self.v = 0.0;
+    }
+    fn is_settled(&self) -> bool {
+        (self.x - self.t).abs() < 0.0008 && self.v.abs() < 0.005
+    }
+    fn step_sub(&mut self, dt: f32) {
+        let a = -self.k * (self.x - self.t) - self.c * self.v;
+        self.v += a * dt;
+        self.x += self.v * dt;
+    }
+}
+
+struct PlugConnectAnim {
+    pull: PlugSpring,
+    force: PlugSpring,
+    slack: PlugSpring,
+    arm: PlugSpring,
+    label: PlugSpring,
+    press: PlugSpring,
+    connected: bool,
+    goal: bool,
+    burst: f32,
+    wind: f32,
+    held: bool,
+    drag_start_x: f32,
+    drag_start_t: f32,
+    drag_went: bool,
+}
+
+impl PlugConnectAnim {
+    fn new(connected: bool) -> Self {
+        let v = if connected { 1.0 } else { 0.0 };
+        Self {
+            pull: PlugSpring::new(v, PC_SETTLE),
+            force: PlugSpring::new(0.0, PC_POP),
+            slack: PlugSpring::new(0.0, PC_TRAIL),
+            arm: PlugSpring::new(v, PC_SOFT),
+            label: PlugSpring::new(v, PC_SETTLE),
+            press: PlugSpring::new(1.0, PC_SETTLE),
+            connected,
+            goal: connected,
+            burst: 1.0,
+            wind: 0.0,
+            held: false,
+            drag_start_x: 0.0,
+            drag_start_t: v,
+            drag_went: false,
+        }
+    }
+
+    fn latch(&mut self, value: bool, reduced: bool) {
+        if self.connected == value {
+            return;
+        }
+        self.connected = value;
+        self.label.t = if value { 1.0 } else { 0.0 };
+        if !reduced {
+            self.force.v = if value { 99.0 } else { -46.0 };
+            self.slack.v = if value { -84.0 } else { 118.0 };
+            self.press.v = if value { 1.05 } else { 0.7 };
+            if value {
+                self.burst = 0.0;
+            }
+        }
+    }
+
+    fn set(&mut self, value: bool, reduced: bool) {
+        self.goal = value;
+        if reduced {
+            let v = if value { 1.0 } else { 0.0 };
+            self.wind = 0.0;
+            self.pull.snap(v);
+            self.force.snap(0.0);
+            self.slack.snap(0.0);
+            self.arm.snap(v);
+            self.label.snap(v);
+            self.press.snap(1.0);
+            self.connected = value;
+            self.burst = 1.0;
+            return;
+        }
+        self.wind = if value && self.pull.x < 0.26 { 0.135 } else { 0.0 };
+        self.pull.tune(PC_SETTLE, false);
+        self.pull.t = if self.wind > 0.0 {
+            -0.19
+        } else if value {
+            1.0
+        } else {
+            0.0
+        };
+        if !value {
+            self.latch(false, false);
+        }
+    }
+
+    fn pointer_down(&mut self, x: f32, reduced: bool) {
+        if self.held {
+            return;
+        }
+        self.held = true;
+        self.wind = 0.0;
+        self.drag_start_x = x;
+        self.drag_start_t = self.pull.x;
+        self.drag_went = false;
+        if !reduced {
+            self.press.t = 0.96;
+            self.pull.tune(PC_FOLLOW, false);
+            self.pull.t = self.pull.x;
+        }
+    }
+
+    fn pointer_move(&mut self, x: f32, px_per_51: f32, reduced: bool) {
+        if !self.held {
+            return;
+        }
+        let dx = x - self.drag_start_x;
+        if !self.drag_went && dx.abs() < 4.0 {
+            return;
+        }
+        self.drag_went = true;
+        let denom = px_per_51.max(12.0);
+        let p = self.drag_start_t + dx / denom;
+        let u = pc_unit(p);
+        self.pull.t = u + 0.19 * ((p - u) * 1.9).tanh();
+        self.press.t = 1.0;
+        if self.pull.t < 0.58 {
+            self.latch(false, reduced);
+        }
+        if reduced {
+            self.pull.snap(pc_unit(p));
+            self.arm.snap(pc_unit(p));
+        }
+    }
+
+    fn pointer_up(&mut self) -> Option<bool> {
+        if !self.held {
+            return None;
+        }
+        self.held = false;
+        self.press.t = 1.0;
+        Some(if self.drag_went {
+            self.pull.t > 0.48
+        } else {
+            !self.goal
+        })
+    }
+
+    fn is_settled(&self) -> bool {
+        !self.held
+            && self.wind <= 0.0
+            && self.burst >= 0.45
+            && self.pull.is_settled()
+            && self.force.is_settled()
+            && self.slack.is_settled()
+            && self.arm.is_settled()
+            && self.label.is_settled()
+            && self.press.is_settled()
+    }
+
+    fn step(&mut self, dt: f32, reduced: bool) {
+        let clamped_dt = dt.clamp(0.0, 1.0 / 30.0);
+        if reduced {
+            if !self.held {
+                let v = if self.goal { 1.0 } else { 0.0 };
+                self.pull.snap(v);
+                self.force.snap(0.0);
+                self.slack.snap(0.0);
+                self.arm.snap(v);
+                self.label.snap(v);
+                self.press.snap(1.0);
+                self.connected = self.goal;
+                self.burst = 1.0;
+                self.wind = 0.0;
+            }
+            return;
+        }
+        let sub = 4;
+        let h = clamped_dt / sub as f32;
+        for _ in 0..sub {
+            if self.wind > 0.0 {
+                self.wind -= h;
+                if self.wind <= 0.0 {
+                    self.wind = 0.0;
+                    self.pull.t = 1.0;
+                }
+            }
+            if self.pull.x > 0.956 && (self.held || self.goal) {
+                self.latch(true, false);
+            }
+            if !self.held && !self.goal && self.pull.x < 0.69 {
+                self.latch(false, false);
+            }
+            self.burst += h;
+            self.arm.t = pc_unit(self.pull.x);
+            self.pull.step_sub(h);
+            self.force.step_sub(h);
+            self.slack.step_sub(h);
+            self.arm.step_sub(h);
+            self.label.step_sub(h);
+            self.press.step_sub(h);
+        }
+        if self.is_settled() {
+            self.pull.snap(self.pull.t);
+            self.force.snap(0.0);
+            self.slack.snap(0.0);
+            self.arm.snap(self.arm.t);
+            self.label.snap(self.label.t);
+            self.press.snap(1.0);
+        }
+    }
+}
+
 struct HitAnim {
     hover: SpringVal,
     press: SpringVal,
@@ -259,6 +518,7 @@ struct UiCtx {
     active_page: Page,
     code_revealed: bool,
     code_copied_at: Option<Instant>,
+    plug: PlugConnectAnim,
     page_scroll: f32,
     page_max_scroll: f32,
     dragging_page_scroll: bool,
@@ -417,6 +677,11 @@ fn update_hover_press_springs(
             changed = true;
         }
         ctx.pressed = new_press;
+    }
+    let running = ctx.state.server_running.load(Ordering::SeqCst);
+    if !ctx.plug.held && ctx.plug.goal != running {
+        ctx.plug.set(running, is_reduced_motion());
+        changed = true;
     }
     if changed {
         ensure_anim_timer(hwnd, ctx);
@@ -1213,6 +1478,297 @@ fn render_card(pm: &mut Pixmap, x: f32, y: f32, w: f32, h: f32, r: f32, bg: (u8,
 }
 
 /// Renders only the scrollable main content area (below custom window buttons strip).
+fn build_rrect_path(x: f32, y: f32, w: f32, h: f32, r: f32) -> Option<tiny_skia::Path> {
+    if w <= 0.0 || h <= 0.0 {
+        return None;
+    }
+    let r = r.min(w * 0.5).min(h * 0.5).max(0.0);
+    let k = 0.5522848 * r;
+    let mut pb = PathBuilder::new();
+    pb.move_to(x + r, y);
+    pb.line_to(x + w - r, y);
+    pb.cubic_to(x + w - r + k, y, x + w, y + r - k, x + w, y + r);
+    pb.line_to(x + w, y + h - r);
+    pb.cubic_to(x + w, y + h - r + k, x + w - r + k, y + h, x + w - r, y + h);
+    pb.line_to(x + r, y + h);
+    pb.cubic_to(x + r - k, y + h, x, y + h - r + k, x, y + h - r);
+    pb.line_to(x, y + r);
+    pb.cubic_to(x, y + r - k, x + r - k, y, x + r, y);
+    pb.close();
+    pb.finish()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_plug_connect(
+    pm: &mut Pixmap,
+    hits: &mut Vec<HitRect>,
+    fonts: &Fonts,
+    cache: &mut HashMap<(u8, u32, char), (fontdue::Metrics, Vec<u8>)>,
+    plug: &PlugConnectAnim,
+    hover: f32,
+    bx: f32,
+    by: f32,
+    bw: f32,
+    bh: f32,
+    s: f32,
+) {
+    // Hitbox stays fixed at unscaled button rect so hover/click targets never jitter during press spring.
+    hits.push(HitRect {
+        id: HitId::StartStopBridge,
+        x: bx,
+        y: by,
+        w: bw,
+        h: bh,
+    });
+
+    let sc = plug.press.x.clamp(0.86, 1.12);
+    let bw_s = bw * sc;
+    let bh_s = bh * sc;
+    let bx_s = bx + (bw - bw_s) * 0.5;
+    let by_s = by + (bh - bh_s) * 0.5;
+    let br_s = 12.0 * s * sc;
+
+    // App dark button surface + subtle hover tint + hairline border
+    let bg = lerp_col(SECONDARY, SECONDARY_HOVER, hover.clamp(0.0, 1.0));
+    let border = if plug.connected {
+        lerp_col(SECONDARY_BORDER, MINT, 0.35)
+    } else {
+        SECONDARY_BORDER
+    };
+    render_card(pm, bx_s, by_s, bw_s, bh_s, br_s, bg, border);
+
+    // Clip plug SVG cleanly inside button rounded rect (equivalent to CSS overflow: hidden)
+    let mut mask_opt = tiny_skia::Mask::new(pm.width(), pm.height());
+    if let Some(ref mut mask) = mask_opt {
+        if let Some(clip_path) = build_rrect_path(
+            bx_s + 1.0,
+            by_s + 1.0,
+            bw_s - 2.0,
+            bh_s - 2.0,
+            (br_s - 1.0).max(0.0),
+        ) {
+            mask.fill_path(&clip_path, FillRule::Winding, true, Transform::identity());
+        }
+    }
+    let mask_ref = mask_opt.as_ref();
+
+    // Map SVG viewBox 120x64 into left portion of button
+    let svg_k = bh_s / 64.0;
+    let svg_tx = bx_s + 3.0 * s * sc;
+    let svg_ty = by_s;
+    let base_xf = Transform::from_scale(svg_k, svg_k).post_translate(svg_tx, svg_ty);
+
+    let wire_col = (130, 130, 130, 255); // grey wire
+    let muted_col = (154, 154, 154, 255); // grey boots & pins
+    let housing_col = (255, 255, 255, 255); // white housing
+    let band_col = (0, 0, 0, 36); // 14% dark band on white housing
+    let led_col = lerp_col(wire_col, MINT, pc_unit(plug.label.x));
+
+    // Exact render math from plug-connect.js
+    let p = plug.pull.x.clamp(-0.23, 1.18);
+    let q = pc_unit(p);
+    let a = plug.arm.x;
+    let xr = 82.0 - 21.0 * q + plug.force.x + 3.0 * (p - q);
+    let yr = 32.0 + plug.slack.x * 0.18;
+    let xl = xr - 43.0 * (1.0 - p.min(1.0));
+    let yl = yr + 3.0 * (1.0 - q) + plug.slack.x * 0.52;
+    let tilt = (q - 1.0) * 9.0 + plug.slack.x * 0.65;
+    let sock_rot = (1.0 - a) * 6.0;
+    let pin = pc_unit((1.0 - q) * 43.0 / 13.0);
+
+    let wire_st = Stroke {
+        width: 4.5,
+        line_cap: LineCap::Round,
+        line_join: LineJoin::Round,
+        ..Stroke::default()
+    };
+    let mut wp = Paint::default();
+    wp.set_color(color(wire_col));
+    wp.anti_alias = true;
+
+    // cableL: M-6 32 C7 (32+slack) (xl-41) (yl+12*(1-a)+slack) (xl-26) (yl-tilt*0.44)
+    let mut cable_l = PathBuilder::new();
+    cable_l.move_to(-6.0, 32.0);
+    cable_l.cubic_to(
+        7.0,
+        32.0 + plug.slack.x,
+        xl - 41.0,
+        yl + 12.0 * (1.0 - a) + plug.slack.x,
+        xl - 26.0,
+        yl - tilt * 0.44,
+    );
+    if let Some(path) = cable_l.finish() {
+        pm.stroke_path(&path, &wp, &wire_st, base_xf, mask_ref);
+    }
+
+    // cableR: M(xr+25) (yr+2.4*(1-a)) Q(xr+34) (yr+6*(1-a)+slack) 115 32
+    let mut cable_r = PathBuilder::new();
+    cable_r.move_to(xr + 25.0, yr + 2.4 * (1.0 - a));
+    cable_r.quad_to(xr + 34.0, yr + 6.0 * (1.0 - a) + plug.slack.x, 115.0, 32.0);
+    if let Some(path) = cable_r.finish() {
+        pm.stroke_path(&path, &wp, &wire_st, base_xf, mask_ref);
+    }
+
+    // Socket group: translate(xr, yr) rotate((1-a)*6)
+    let sock_xf = Transform::from_rotate(sock_rot)
+        .post_translate(xr, yr)
+        .post_concat(base_xf);
+    let mut mp = Paint::default();
+    mp.set_color(color(muted_col));
+    mp.anti_alias = true;
+    let mut hp = Paint::default();
+    hp.set_color(color(housing_col));
+    hp.anti_alias = true;
+    let mut bp = Paint::default();
+    bp.set_color(color(band_col));
+    bp.anti_alias = true;
+
+    if let Some(path) = build_rrect_path(22.0, -5.0, 8.0, 10.0, 3.0) {
+        pm.fill_path(&path, &mp, FillRule::Winding, sock_xf, mask_ref);
+    }
+    // Socket housing: M1-12h12q11 0 11 11v2q0 11-11 11H1q-2 0-2-2v-20q0-2 2-2
+    let mut sh = PathBuilder::new();
+    sh.move_to(1.0, -12.0);
+    sh.line_to(13.0, -12.0);
+    sh.quad_to(24.0, -12.0, 24.0, -1.0);
+    sh.line_to(24.0, 1.0);
+    sh.quad_to(24.0, 12.0, 13.0, 12.0);
+    sh.line_to(1.0, 12.0);
+    sh.quad_to(-1.0, 12.0, -1.0, 10.0);
+    sh.line_to(-1.0, -10.0);
+    sh.quad_to(-1.0, -12.0, 1.0, -12.0);
+    sh.close();
+    if let Some(path) = sh.finish() {
+        pm.fill_path(&path, &hp, FillRule::Winding, sock_xf, mask_ref);
+    }
+    if let Some(path) = build_rrect_path(2.0, -12.0, 3.0, 24.0, 1.0) {
+        pm.fill_path(&path, &bp, FillRule::Winding, sock_xf, mask_ref);
+    }
+    if let Some(path) = build_rrect_path(13.0 - 2.6, -2.6, 5.2, 5.2, 2.6) {
+        let mut lp = Paint::default();
+        lp.set_color(color(led_col));
+        lp.anti_alias = true;
+        pm.fill_path(&path, &lp, FillRule::Winding, sock_xf, mask_ref);
+    }
+
+    // Jack group: translate(xl, yl) rotate(tilt)
+    let jack_xf = Transform::from_rotate(tilt)
+        .post_translate(xl, yl)
+        .post_concat(base_xf);
+    // Pins rect: x=-3, y=-7, width=3+13*pin, height=14, rx=2.8
+    if let Some(path) = build_rrect_path(-3.0, -7.0, 3.0 + 13.0 * pin, 14.0, 2.8) {
+        pm.fill_path(&path, &mp, FillRule::Winding, jack_xf, mask_ref);
+    }
+    // Notches: M5-3h3m-3 6h3
+    let notch_a = pc_smooth((pin - 0.56) * 5.0);
+    if notch_a > 0.01 {
+        let mut np = Paint::default();
+        np.set_color(color((bg.0, bg.1, bg.2, (notch_a * 255.0).round() as u8)));
+        np.anti_alias = true;
+        let nst = Stroke {
+            width: 2.0,
+            line_cap: LineCap::Round,
+            ..Stroke::default()
+        };
+        let mut nb = PathBuilder::new();
+        nb.move_to(5.0, -3.0);
+        nb.line_to(8.0, -3.0);
+        nb.move_to(5.0, 3.0);
+        nb.line_to(8.0, 3.0);
+        if let Some(path) = nb.finish() {
+            pm.stroke_path(&path, &np, &nst, jack_xf, mask_ref);
+        }
+    }
+    // Jack boot: x=-30, y=-5, w=8, h=10, rx=3
+    if let Some(path) = build_rrect_path(-30.0, -5.0, 8.0, 10.0, 3.0) {
+        pm.fill_path(&path, &mp, FillRule::Winding, jack_xf, mask_ref);
+    }
+    // Jack housing: M-2-12h-11q-11 0-11 11v2q0 11 11 11h11q2 0 2-2v-20q0-2-2-2
+    let mut jh = PathBuilder::new();
+    jh.move_to(-2.0, -12.0);
+    jh.line_to(-13.0, -12.0);
+    jh.quad_to(-24.0, -12.0, -24.0, -1.0);
+    jh.line_to(-24.0, 1.0);
+    jh.quad_to(-24.0, 12.0, -13.0, 12.0);
+    jh.line_to(-2.0, 12.0);
+    jh.quad_to(0.0, 12.0, 0.0, 10.0);
+    jh.line_to(0.0, -10.0);
+    jh.quad_to(0.0, -12.0, -2.0, -12.0);
+    jh.close();
+    if let Some(path) = jh.finish() {
+        pm.fill_path(&path, &hp, FillRule::Winding, jack_xf, mask_ref);
+    }
+    // Jack band: x=-6, y=-12, w=3, h=24, rx=1
+    if let Some(path) = build_rrect_path(-6.0, -12.0, 3.0, 24.0, 1.0) {
+        pm.fill_path(&path, &bp, FillRule::Winding, jack_xf, mask_ref);
+    }
+
+    // Flash burst: 6 mint radial lines on connect
+    let bt = pc_unit(plug.burst / 0.42);
+    let flash_a = 1.0 - pc_smooth((bt - 0.25) / 0.75);
+    if flash_a > 0.01 {
+        let fsc = 0.67 + 0.76 * (1.0 - (1.0 - bt).powi(3));
+        let mut fp = Paint::default();
+        fp.set_color(color((MINT.0, MINT.1, MINT.2, (flash_a * 255.0).round() as u8)));
+        fp.anti_alias = true;
+        let fst = Stroke {
+            width: 2.3,
+            line_cap: LineCap::Round,
+            ..Stroke::default()
+        };
+        let flash_base = Transform::from_scale(fsc, fsc)
+            .post_translate(xr, yr)
+            .post_concat(base_xf);
+        let mut line = PathBuilder::new();
+        line.move_to(0.0, 0.0);
+        line.line_to(0.0, -6.0);
+        if let Some(lp) = line.finish() {
+            for deg in [0.0_f32, 32.0, -32.0, 148.0, 180.0, 212.0] {
+                let fxf = Transform::from_translate(0.0, -17.0)
+                    .post_rotate(deg)
+                    .post_concat(flash_base);
+                pm.stroke_path(&lp, &fp, &fst, fxf, mask_ref);
+            }
+        }
+    }
+
+    // Vertical sliding label: "Start Bridge" (disconnected) <-> "Bridge active" (connected, mint)
+    let lbl_x = bx_s + 94.0 * s * sc;
+    let lbl_h = 22.0 * s * sc;
+    let lbl_y = by_s + (bh_s - lbl_h) * 0.5;
+    let lbl_w = (bx_s + bw_s - 10.0 * s * sc - lbl_x).max(0.0);
+    let lbl_clip = Some((lbl_x, lbl_y, lbl_w, lbl_h));
+    let base_y = lbl_y + lbl_h * 0.72;
+    let off_dy = -1.05 * lbl_h * plug.label.x;
+    let on_dy = 1.05 * lbl_h * (1.0 - plug.label.x);
+    draw_text(
+        pm,
+        fonts,
+        cache,
+        2,
+        13.0 * s * sc,
+        lbl_x,
+        base_y + off_dy,
+        "Start Bridge",
+        TEXT_PRIMARY,
+        0.0,
+        lbl_clip,
+    );
+    draw_text(
+        pm,
+        fonts,
+        cache,
+        2,
+        13.0 * s * sc,
+        lbl_x,
+        base_y + on_dy,
+        "Bridge active",
+        MINT,
+        0.0,
+        lbl_clip,
+    );
+}
+
 fn render_page_content(ctx: &mut UiCtx, cw: u32, ch: u32, s: f32, main_x_abs: f32, top_abs: f32) -> (Pixmap, f32) {
     let mut pm = Pixmap::new(cw.max(100), ch.max(100)).unwrap();
     let pad_x = 26.0 * s;
@@ -1220,7 +1776,6 @@ fn render_page_content(ctx: &mut UiCtx, cw: u32, ch: u32, s: f32, main_x_abs: f3
     let oy = -ctx.page_scroll;
     let mut y = 6.0 * s + oy;
     let mut page_hits: Vec<HitRect> = Vec::new();
-    let running = ctx.state.server_running.load(Ordering::SeqCst);
     let sharing_on = ctx.state.perm("screen_sharing");
     let paused = ctx.state.sharing_paused.load(Ordering::SeqCst);
     let copied_recently = ctx
@@ -1230,7 +1785,11 @@ fn render_page_content(ctx: &mut UiCtx, cw: u32, ch: u32, s: f32, main_x_abs: f3
 
     match ctx.active_page {
         Page::General => {
-            // Header row: "General" + status dot + "Bridge active" + "Stop Bridge"/"Start Bridge"
+            // Header row: "General" + Plug to connect (Start Bridge / Bridge active)
+            let plug_w = 212.0 * s;
+            let plug_h = 46.0 * s;
+            let plug_x = pad_x + iw - plug_w;
+            let plug_y = y;
             draw_text(
                 &mut pm,
                 &ctx.fonts,
@@ -1238,61 +1797,27 @@ fn render_page_content(ctx: &mut UiCtx, cw: u32, ch: u32, s: f32, main_x_abs: f3
                 0,
                 22.0 * s,
                 pad_x,
-                y + 26.0 * s,
+                y + 30.0 * s,
                 "General",
                 TEXT_PRIMARY,
                 0.0,
                 None,
             );
-            let btn_w = 114.0 * s;
-            let btn_h = 36.0 * s;
-            let btn_x = pad_x + iw - btn_w;
-            let (h_ss, p_ss) = get_hit_anim(ctx, HitId::StartStopBridge);
-            draw_button(
+            let (h_ss, _p_ss) = get_hit_anim(ctx, HitId::StartStopBridge);
+            draw_plug_connect(
                 &mut pm,
                 &mut page_hits,
                 &ctx.fonts,
                 &mut ctx.glyph_cache,
+                &ctx.plug,
                 h_ss,
-                p_ss,
-                HitId::StartStopBridge,
-                btn_x,
-                y + 1.0 * s,
-                btn_w,
-                btn_h,
-                10.0 * s,
-                if running { "Stop Bridge" } else { "Start Bridge" },
-                12.5 * s,
-                if running { SECONDARY } else { MINT },
-                if running { SECONDARY_HOVER } else { MINT_HOVER },
-                if running { SECONDARY_PRESS } else { MINT_PRESS },
-                if running { TEXT_PRIMARY } else { MINT_INK },
-                if running { Some(SECONDARY_BORDER) } else { Some(MINT) },
-                true,
+                plug_x,
+                plug_y,
+                plug_w,
+                plug_h,
+                s,
             );
-            let st_txt = if running {
-                "Bridge active"
-            } else {
-                "Bridge stopped"
-            };
-            let st_w = measure_text(&ctx.fonts, &mut ctx.glyph_cache, 1, 12.5 * s, st_txt, 0.0);
-            let st_x = btn_x - 14.0 * s - st_w;
-            let dot_c = if running { MINT } else { PAUSED_GREY };
-            fill_rrect(&mut pm, st_x - 14.0 * s, y + 15.0 * s, 8.0 * s, 8.0 * s, 4.0 * s, dot_c);
-            draw_text(
-                &mut pm,
-                &ctx.fonts,
-                &mut ctx.glyph_cache,
-                1,
-                12.5 * s,
-                st_x,
-                y + 23.5 * s,
-                st_txt,
-                TEXT_PRIMARY,
-                0.0,
-                None,
-            );
-            y += 48.0 * s;
+            y += 56.0 * s;
 
             // --- Pairing code card (exact design layout) ---
             let ips = ctx.state.cached_ips.lock().unwrap().clone();
@@ -2308,6 +2833,9 @@ fn handle_click(hwnd: HWND, ctx: &mut UiCtx, id: HitId) {
             } else if let Err(e) = start_server(ctx.state.clone()) {
                 ctx.state.log(format!("Server start failed: {}", e));
             }
+            let now_running = ctx.state.server_running.load(Ordering::SeqCst);
+            ctx.plug.set(now_running, is_reduced_motion());
+            ensure_anim_timer(hwnd, ctx);
             ctx.state.notify_pill();
         }
         HitId::CopyCodeIcon => {
@@ -2461,6 +2989,7 @@ fn handle_click(hwnd: HWND, ctx: &mut UiCtx, id: HitId) {
             }
             ensure_anim_timer(hwnd, ctx);
             ctx.state.emergency_disconnect("dashboard");
+            ctx.plug.set(false, is_reduced_motion());
             show_toast(hwnd, ctx, "Disconnected — all permissions off");
             update_tray_tooltip(hwnd, ctx);
         }
@@ -2636,6 +3165,11 @@ fn sync_toggle_targets_from_state(hwnd: HWND, ctx: &mut UiCtx) {
             changed = true;
         }
     }
+    let running = ctx.state.server_running.load(Ordering::SeqCst);
+    if !ctx.plug.held && ctx.plug.goal != running {
+        ctx.plug.set(running, is_reduced_motion());
+        changed = true;
+    }
     if changed {
         ensure_anim_timer(hwnd, ctx);
     }
@@ -2796,6 +3330,13 @@ unsafe extern "system" fn wndproc(
                                     active = true;
                                 }
                             }
+                            if !ctx.plug.is_settled() {
+                                ctx.plug.step(dt, is_reduced_motion());
+                                need_repaint = true;
+                                if !ctx.plug.is_settled() {
+                                    active = true;
+                                }
+                            }
                             if let Some(t) = ctx.hover_since {
                                 if t.elapsed().as_secs_f32() < 0.12 {
                                     active = true;
@@ -2915,6 +3456,12 @@ unsafe extern "system" fn wndproc(
                                 + ratio * ctx.page_max_scroll)
                                 .clamp(0.0, ctx.page_max_scroll);
                             need_repaint = true;
+                        } else if ctx.plug.held {
+                            let svg_k = (46.0 * ctx.scale) / 64.0;
+                            let px_per_51 = 51.0 * svg_k;
+                            ctx.plug.pointer_move(x, px_per_51, is_reduced_motion());
+                            ensure_anim_timer(hwnd, ctx);
+                            need_repaint = true;
                         } else {
                             let h = find_hit(&ctx.hits, x, y);
                             if h != ctx.hovered {
@@ -2950,6 +3497,9 @@ unsafe extern "system" fn wndproc(
                             ctx.dragging_page_scroll = true;
                             ctx.page_scroll_drag_start_y = y;
                             ctx.page_scroll_drag_start_val = ctx.page_scroll;
+                        } else if h == Some(HitId::StartStopBridge) {
+                            ctx.plug.pointer_down(x, is_reduced_motion());
+                            ensure_anim_timer(hwnd, ctx);
                         }
                         let hv = ctx.hovered;
                         update_hover_press_springs(hwnd, ctx, hv, h);
@@ -2971,7 +3521,27 @@ unsafe extern "system" fn wndproc(
                         let was = ctx.pressed;
                         let now_hit = find_hit(&ctx.hits, x, y);
                         update_hover_press_springs(hwnd, ctx, now_hit, None);
-                        if let Some(id) = was {
+                        if ctx.plug.held {
+                            let drag_went = ctx.plug.drag_went;
+                            if let Some(target_on) = ctx.plug.pointer_up() {
+                                if drag_went || now_hit == Some(HitId::StartStopBridge) {
+                                    let cur = ctx.state.server_running.load(Ordering::SeqCst);
+                                    if target_on != cur {
+                                        if target_on {
+                                            if let Err(e) = start_server(ctx.state.clone()) {
+                                                ctx.state.log(format!("Server start failed: {}", e));
+                                            }
+                                        } else {
+                                            stop_server(&ctx.state);
+                                        }
+                                        ctx.state.notify_pill();
+                                    }
+                                }
+                                let actual = ctx.state.server_running.load(Ordering::SeqCst);
+                                ctx.plug.set(actual, is_reduced_motion());
+                                ensure_anim_timer(hwnd, ctx);
+                            }
+                        } else if let Some(id) = was {
                             if now_hit == Some(id) {
                                 match id {
                                     HitId::WinMin
@@ -3214,6 +3784,7 @@ pub fn create_dashboard_window(state: Arc<AppState>) -> HWND {
         active_page: Page::General,
         code_revealed: false, // Masked ****** by default
         code_copied_at: None,
+        plug: PlugConnectAnim::new(state.server_running.load(Ordering::SeqCst)),
         page_scroll: 0.0,
         page_max_scroll: 0.0,
         dragging_page_scroll: false,
