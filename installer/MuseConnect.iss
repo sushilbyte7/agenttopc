@@ -3,7 +3,7 @@
 ; and approved files (%USERPROFILE%\MuseConnectFiles) on uninstall.
 
 #define MyAppName "Muse Connect"
-#define MyAppVersion "1.2.0"
+#define MyAppVersion "1.2.1"
 #define MyAppPublisher "Muse Connect"
 #define MyAppURL "https://github.com/sushilbyte7/muse-connect"
 #define MyAppExeName "MuseConnect.exe"
