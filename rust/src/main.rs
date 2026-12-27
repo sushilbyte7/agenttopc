@@ -16,6 +16,8 @@ use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::thread;
 use win32::wide;
+use windows_sys::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS};
+use windows_sys::Win32::System::Threading::CreateMutexW;
 use windows_sys::Win32::UI::HiDpi::{
     SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
 };
@@ -24,7 +26,8 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows_sys::Win32::UI::Shell::SetCurrentProcessExplicitAppUserModelID;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    DispatchMessageW, GetMessageW, TranslateMessage, MSG, WM_HOTKEY,
+    DispatchMessageW, FindWindowW, GetMessageW, SetForegroundWindow, ShowWindow, TranslateMessage,
+    MSG, SW_RESTORE, SW_SHOW, WM_HOTKEY,
 };
 
 fn spawn_killswitch_hotkey(state: Arc<AppState>) {
@@ -49,6 +52,7 @@ fn spawn_killswitch_hotkey(state: Arc<AppState>) {
                 state.set_perm("screen_control", false);
                 state.set_perm("screen_sharing", false);
                 server::stop_server(&state);
+                state.delete_legacy_activity_logs();
                 state.log("KILL SWITCH (Ctrl+Alt+K): exiting completely.");
                 let hwnd = *state.ui_hwnd.lock().unwrap();
                 if hwnd != 0 {
@@ -76,8 +80,28 @@ fn main() {
         let _ = SetCurrentProcessExplicitAppUserModelID(wide(APP_ID).as_ptr());
     }
 
+    // Single-instance guard: focus existing window and exit cleanly if already running.
+    let _single_instance = unsafe {
+        let h = CreateMutexW(
+            std::ptr::null(),
+            0,
+            wide("Local\\MuseConnectDesktopAgentSingleInstance").as_ptr(),
+        );
+        if !h.is_null() && GetLastError() == ERROR_ALREADY_EXISTS {
+            let existing = FindWindowW(wide("MuseConnectRustDashboard").as_ptr(), std::ptr::null());
+            if !existing.is_null() {
+                ShowWindow(existing, SW_SHOW);
+                ShowWindow(existing, SW_RESTORE);
+                SetForegroundWindow(existing);
+            }
+            return;
+        }
+        h
+    };
+
     updater::cleanup_old_exe();
     let state = AppState::new();
+    state.delete_legacy_activity_logs();
     let _ = state.approved_folder();
     state.log(format!("{} started.", APP_NAME));
 

@@ -1,5 +1,4 @@
-use crate::server::stop_server;
-use crate::state::{AppState, WM_APP_PILL_SYNC, WM_APP_REFRESH};
+use crate::state::{AppState, WM_APP_PILL_SYNC};
 use crate::ui::{FONT_BODY_BOLD_BYTES, FONT_BODY_BYTES, FONT_DISPLAY_BYTES};
 use crate::win32::{screen_size, wide};
 use fontdue::{Font, FontSettings};
@@ -1062,17 +1061,7 @@ fn handle_click(hwnd: HWND, ctx: &mut PillCtx, id: HitId) {
             }
         }
         HitId::StopBtn => {
-            // Same Emergency Disconnect behavior as Python ControlBar stop button
-            ctx.state.sharing_paused.store(false, Ordering::SeqCst);
-            ctx.state.set_perm("screen_control", false);
-            ctx.state.set_perm("screen_sharing", false);
-            stop_server(&ctx.state);
-            ctx.state.regenerate_code();
-            ctx.state.log(
-                "EMERGENCY DISCONNECT (floating pill stop): server stopped, sharing+control OFF, code regenerated.",
-            );
-            ctx.state.notify_border();
-            ctx.state.notify_ui(WM_APP_REFRESH);
+            ctx.state.emergency_disconnect("floating pill stop");
         }
         HitId::PanelOpenDash => {
             let dash = *ctx.state.ui_hwnd.lock().unwrap();

@@ -59,6 +59,9 @@ fn respond_json(req: Request, code: u16, body: Value) {
 }
 
 fn handle_request(state: Arc<AppState>, mut req: Request) {
+    if !state.server_running.load(Ordering::SeqCst) {
+        return respond_json(req, 503, json!({ "error": "bridge stopped" }));
+    }
     let ip = req
         .remote_addr()
         .map(|a| a.ip().to_string())
@@ -328,6 +331,11 @@ pub fn stop_server(state: &AppState) {
     if state.server_running.swap(false, Ordering::SeqCst) {
         if let Some(srv) = state.server_handle.lock().unwrap().take() {
             srv.unblock();
+            // Wake the OS accept() immediately so tiny_http exits and drops the listening socket.
+            let port = state.cfg.lock().unwrap().port;
+            if let Ok(addr) = format!("127.0.0.1:{}", port).parse() {
+                let _ = std::net::TcpStream::connect_timeout(&addr, Duration::from_millis(80));
+            }
         }
         state.clear_frame();
         state.log("Bridge server stopped.");

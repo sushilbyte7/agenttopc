@@ -6,6 +6,7 @@ use base64::Engine;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::fs;
+use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 use std::os::windows::process::CommandExt;
 use std::process::{Command, Stdio};
@@ -279,7 +280,65 @@ fn region_hash(x: f64, y: f64) -> Result<String, String> {
     Ok(digest[..8].iter().map(|b| format!("{:02x}", b)).collect())
 }
 
-fn run_one_action(step: &Value) -> Result<(), ToolError> {
+/// Fail-closed check invoked both on entry AND immediately before every side effect.
+fn ensure_allowed(state: &AppState, perm: &str) -> Result<(), ToolError> {
+    if state.sharing_paused.load(Ordering::SeqCst) {
+        return Err(ToolError::Permission(PAUSED_ERROR.to_string()));
+    }
+    if !state.perm(perm) {
+        return Err(ToolError::Permission(format!(
+            "permission '{}' is OFF in the agent dashboard",
+            perm
+        )));
+    }
+    Ok(())
+}
+
+fn has_shell_metachar(s: &str) -> bool {
+    s.chars().any(|c| {
+        matches!(
+            c,
+            '&' | '|' | ';' | '<' | '>' | '^' | '$' | '%' | '`' | '"' | '\'' | '\r' | '\n' | '\0'
+        )
+    })
+}
+
+fn read_pipe_capped(mut pipe: impl Read, cap: usize) -> (Vec<u8>, usize) {
+    let mut kept = Vec::with_capacity(cap.min(64 * 1024));
+    let mut total = 0usize;
+    let mut buf = [0u8; 8192];
+    loop {
+        match pipe.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                total = total.saturating_add(n);
+                if kept.len() < cap {
+                    let take = (cap - kept.len()).min(n);
+                    kept.extend_from_slice(&buf[..take]);
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        }
+    }
+    (kept, total)
+}
+
+fn format_capped_output(kept: &[u8], orig_bytes: usize, cap: usize) -> (String, bool) {
+    let truncated = orig_bytes > cap;
+    let mut text = String::from_utf8_lossy(kept).to_string();
+    if truncated {
+        text.push_str(&format!(
+            "\n...[truncated: {} bytes total, showing first {} bytes]",
+            orig_bytes,
+            kept.len()
+        ));
+    }
+    (text, truncated)
+}
+
+fn run_one_action(state: &AppState, step: &Value) -> Result<(), ToolError> {
+    ensure_allowed(state, "screen_control")?;
     let t = get_str(step, "type").to_lowercase();
     match t.as_str() {
         "click" | "tap" => {
@@ -288,23 +347,29 @@ fn run_one_action(step: &Value) -> Result<(), ToolError> {
             let btn = step.get("button").and_then(|v| v.as_str()).unwrap_or("left");
             let double = get_bool(step, "double", false);
             let settle = get_u64(step, "settleMs", 60);
+            ensure_allowed(state, "screen_control")?;
             win32::mouse_click_norm(x, y, btn, 0, double, settle);
         }
         "move" | "cursor_move" => {
             let x = clamp01(get_f64(step, "x", None)?);
             let y = clamp01(get_f64(step, "y", None)?);
+            ensure_allowed(state, "screen_control")?;
             win32::mouse_move_norm(x, y);
         }
         "key" => {
-            win32::press_key(get_str(step, "key")).map_err(ToolError::BadRequest)?;
+            let key = get_str(step, "key");
+            ensure_allowed(state, "screen_control")?;
+            win32::press_key(key).map_err(ToolError::BadRequest)?;
         }
         "type" => {
             let txt: String = get_str(step, "text").chars().take(5000).collect();
+            ensure_allowed(state, "screen_control")?;
             win32::type_text(&txt);
         }
         "paste" | "type_fast" | "paste_text" => {
             let txt: String = get_str(step, "text").chars().take(10000).collect();
             let restore = get_bool(step, "restoreClipboard", true);
+            ensure_allowed(state, "screen_control")?;
             win32::paste_text(&txt, restore);
         }
         "wait" => {
@@ -317,18 +382,21 @@ fn run_one_action(step: &Value) -> Result<(), ToolError> {
             let x2 = clamp01(get_f64(step, "x2", None)?);
             let y2 = clamp01(get_f64(step, "y2", None)?);
             let dur = get_u64(step, "durationMs", 300);
+            ensure_allowed(state, "screen_control")?;
             win32::mouse_drag_norm(x1, y1, x2, y2, dur);
         }
         "scroll" => {
             let x = clamp01(get_f64(step, "x", Some(0.5))?);
             let y = clamp01(get_f64(step, "y", Some(0.5))?);
             let dy = get_i64(step, "dy", 600) as i32;
+            ensure_allowed(state, "screen_control")?;
             win32::mouse_scroll_norm(x, y, dy);
         }
         "long_press" => {
             let x = clamp01(get_f64(step, "x", None)?);
             let y = clamp01(get_f64(step, "y", None)?);
             let dur = get_u64(step, "durationMs", 600);
+            ensure_allowed(state, "screen_control")?;
             win32::mouse_click_norm(x, y, "left", dur, false, 60);
         }
         other => return Err(ToolError::BadRequest(format!("unknown action type: {}", other))),
@@ -357,19 +425,9 @@ fn call_tool_impl(state: &Arc<AppState>, name: &str, args: &Value) -> Result<Val
     let perm = tool_permission(name)
         .ok_or_else(|| ToolError::BadRequest(format!("unknown tool: {}", name)))?;
 
-    // Pause blocks every screen image endpoint regardless of toggles.
-    if state.sharing_paused.load(Ordering::SeqCst)
-        && matches!(name, "screen.frame" | "screen.frame_region" | "screen.screenshot")
-    {
-        return Err(ToolError::Permission(PAUSED_ERROR.to_string()));
-    }
-
-    if !state.perm(perm) {
-        return Err(ToolError::Permission(format!(
-            "permission '{}' is OFF in the agent dashboard",
-            perm
-        )));
-    }
+    // Pause blocks ALL agent actions (screen, click, type, file, shell, apps, device, power)
+    // without modifying any permission toggle.
+    ensure_allowed(state, perm)?;
 
     match name {
         "device.info" => Ok(win32::device_info(VERSION)),
@@ -377,6 +435,7 @@ fn call_tool_impl(state: &Arc<AppState>, name: &str, args: &Value) -> Result<Val
         "device.shutdown" => {
             let delay = get_i64(args, "delaySeconds", 30).clamp(0, 3600);
             let msg = format!("{}: remote shutdown requested", APP_NAME);
+            ensure_allowed(state, "power")?;
             Command::new("shutdown.exe")
                 .args(["/s", "/t", &delay.to_string(), "/c", &msg])
                 .output()
@@ -390,6 +449,7 @@ fn call_tool_impl(state: &Arc<AppState>, name: &str, args: &Value) -> Result<Val
         }
 
         "device.shutdown_cancel" => {
+            ensure_allowed(state, "power")?;
             let out = Command::new("shutdown.exe")
                 .args(["/a"])
                 .output()
@@ -440,6 +500,7 @@ fn call_tool_impl(state: &Arc<AppState>, name: &str, args: &Value) -> Result<Val
             if meta.len() > 1024 * 1024 {
                 return Err(ToolError::BadRequest("file larger than 1MB".to_string()));
             }
+            ensure_allowed(state, "files")?;
             let bytes = fs::read(&target).map_err(|e| ToolError::Internal(e.to_string()))?;
             let content = String::from_utf8_lossy(&bytes).to_string();
             let fname = target
@@ -463,8 +524,10 @@ fn call_tool_impl(state: &Arc<AppState>, name: &str, args: &Value) -> Result<Val
                 return Err(ToolError::BadRequest("content larger than 1MB".to_string()));
             }
             if let Some(parent) = target.parent() {
+                ensure_allowed(state, "files")?;
                 fs::create_dir_all(parent).map_err(|e| ToolError::Internal(e.to_string()))?;
             }
+            ensure_allowed(state, "files")?;
             fs::write(&target, data).map_err(|e| ToolError::Internal(e.to_string()))?;
             let display = clean_display_path(&target);
             state.log(format!("files.write: {} ({} bytes)", display, data.len()));
@@ -482,6 +545,7 @@ fn call_tool_impl(state: &Arc<AppState>, name: &str, args: &Value) -> Result<Val
         "files.mkdir" => {
             let req_name = get_file_arg(args)?;
             let target = safe_approved_path(state, &req_name, true)?;
+            ensure_allowed(state, "files")?;
             fs::create_dir_all(&target).map_err(|e| ToolError::Internal(e.to_string()))?;
             let display = clean_display_path(&target);
             state.log(format!("files.mkdir: {}", display));
@@ -501,6 +565,8 @@ fn call_tool_impl(state: &Arc<AppState>, name: &str, args: &Value) -> Result<Val
             let preview: String = command.chars().take(300).collect();
             state.log(format!("shell.exec (timeout {}s): {}", timeout_s, preview));
 
+            // Fail-closed re-check right before spawning command.
+            ensure_allowed(state, "shell")?;
             let mut child = Command::new("cmd.exe")
                 .args(["/C", &command])
                 .current_dir(&folder)
@@ -510,6 +576,18 @@ fn call_tool_impl(state: &Arc<AppState>, name: &str, args: &Value) -> Result<Val
                 .spawn()
                 .map_err(|e| ToolError::Internal(e.to_string()))?;
 
+            // Drain stdout/stderr concurrently on reader threads so pipes never deadlock at >64 KB.
+            const CAP_BYTES: usize = 20_000;
+            let pid = child.id();
+            let out_handle = child
+                .stdout
+                .take()
+                .map(|pipe| thread::spawn(move || read_pipe_capped(pipe, CAP_BYTES)));
+            let err_handle = child
+                .stderr
+                .take()
+                .map(|pipe| thread::spawn(move || read_pipe_capped(pipe, CAP_BYTES)));
+
             let deadline = Instant::now() + Duration::from_secs(timeout_s);
             let mut timed_out = false;
             let exit_code = loop {
@@ -518,28 +596,28 @@ fn call_tool_impl(state: &Arc<AppState>, name: &str, args: &Value) -> Result<Val
                     Ok(None) => {
                         if Instant::now() >= deadline {
                             timed_out = true;
+                            // Kill the entire process tree spawned by cmd.exe.
+                            let _ = Command::new("taskkill")
+                                .args(["/PID", &pid.to_string(), "/T", "/F"])
+                                .creation_flags(0x0800_0000)
+                                .output();
                             let _ = child.kill();
                             let _ = child.wait();
                             break None;
                         }
-                        thread::sleep(Duration::from_millis(50));
+                        thread::sleep(Duration::from_millis(25));
                     }
                     Err(_) => break None,
                 }
             };
-            let output = child.wait_with_output().ok();
-            let (raw_out, raw_err) = match output {
-                Some(o) => (
-                    String::from_utf8_lossy(&o.stdout).to_string(),
-                    String::from_utf8_lossy(&o.stderr).to_string(),
-                ),
-                None => (String::new(), String::new()),
-            };
-            let cap = 20_000usize;
-            let stdout_trunc = raw_out.chars().count() > cap;
-            let stderr_trunc = raw_err.chars().count() > cap;
-            let stdout: String = raw_out.chars().take(cap).collect();
-            let stderr: String = raw_err.chars().take(cap).collect();
+            let (raw_out, orig_out_bytes) = out_handle
+                .and_then(|h| h.join().ok())
+                .unwrap_or_else(|| (Vec::new(), 0));
+            let (raw_err, orig_err_bytes) = err_handle
+                .and_then(|h| h.join().ok())
+                .unwrap_or_else(|| (Vec::new(), 0));
+            let (stdout, stdout_trunc) = format_capped_output(&raw_out, orig_out_bytes, CAP_BYTES);
+            let (stderr, stderr_trunc) = format_capped_output(&raw_err, orig_err_bytes, CAP_BYTES);
             Ok(json!({
                 "exitCode": exit_code,
                 "timedOut": timed_out,
@@ -547,46 +625,100 @@ fn call_tool_impl(state: &Arc<AppState>, name: &str, args: &Value) -> Result<Val
                 "stdout": stdout,
                 "stderr": stderr,
                 "stdoutTruncated": stdout_trunc,
-                "stderrTruncated": stderr_trunc
+                "stderrTruncated": stderr_trunc,
+                "stdoutBytes": orig_out_bytes,
+                "stderrBytes": orig_err_bytes
             }))
         }
 
         "apps.list" => Ok(json!({ "apps": win32::scan_apps() })),
 
         "apps.open" => {
-            let mut path = args
-                .get("path")
-                .and_then(|v| v.as_str())
-                .map(|s| s.to_string());
-            if path.is_none() {
-                let wanted = get_str(args, "name").to_lowercase();
-                if !wanted.is_empty() {
-                    let apps = win32::scan_apps();
-                    for a in &apps {
-                        if a.get("name").and_then(|v| v.as_str()).map(|s| s.to_lowercase())
-                            == Some(wanted.clone())
-                        {
-                            path = a.get("path").and_then(|v| v.as_str()).map(|s| s.to_string());
+            // Strictly allowlisted to Start Menu shortcuts (.lnk/.url) returned by scan_apps().
+            // Never accepts arbitrary executables, scripts, URLs, or shell metacharacters.
+            let raw_path = args.get("path").and_then(|v| v.as_str()).map(|s| s.trim());
+            let raw_name = args.get("name").and_then(|v| v.as_str()).map(|s| s.trim());
+            if let Some(p) = raw_path {
+                if has_shell_metachar(p) {
+                    return Err(ToolError::Permission(
+                        "apps.open blocked: path contains disallowed shell characters".to_string(),
+                    ));
+                }
+            }
+            if let Some(n) = raw_name {
+                if has_shell_metachar(n) {
+                    return Err(ToolError::Permission(
+                        "apps.open blocked: name contains disallowed shell characters".to_string(),
+                    ));
+                }
+            }
+
+            let apps = win32::scan_apps();
+            let mut chosen: Option<String> = None;
+
+            if let Some(req_path) = raw_path.filter(|s| !s.is_empty()) {
+                let req_canon = fs::canonicalize(req_path).ok();
+                for a in &apps {
+                    if let Some(ap) = a.get("path").and_then(|v| v.as_str()) {
+                        let exact_str = ap.eq_ignore_ascii_case(req_path);
+                        let exact_canon = match (&req_canon, fs::canonicalize(ap).ok()) {
+                            (Some(rc), Some(ac)) => rc == &ac,
+                            _ => false,
+                        };
+                        if exact_str || exact_canon {
+                            chosen = Some(ap.to_string());
                             break;
                         }
                     }
-                    if path.is_none() {
-                        for a in &apps {
-                            if a.get("name")
-                                .and_then(|v| v.as_str())
-                                .map(|s| s.to_lowercase().contains(&wanted))
-                                .unwrap_or(false)
-                            {
-                                path = a.get("path").and_then(|v| v.as_str()).map(|s| s.to_string());
-                                break;
-                            }
+                }
+                if chosen.is_none() {
+                    return Err(ToolError::Permission(
+                        "apps.open blocked: path is not in the Start Menu app allowlist"
+                            .to_string(),
+                    ));
+                }
+            } else if let Some(wanted_raw) = raw_name.filter(|s| !s.is_empty()) {
+                let wanted = wanted_raw.to_lowercase();
+                for a in &apps {
+                    if a.get("name")
+                        .and_then(|v| v.as_str())
+                        .map(|s| s.to_lowercase())
+                        == Some(wanted.clone())
+                    {
+                        chosen = a.get("path").and_then(|v| v.as_str()).map(|s| s.to_string());
+                        break;
+                    }
+                }
+                if chosen.is_none() {
+                    for a in &apps {
+                        if a.get("name")
+                            .and_then(|v| v.as_str())
+                            .map(|s| s.to_lowercase().contains(&wanted))
+                            .unwrap_or(false)
+                        {
+                            chosen = a.get("path").and_then(|v| v.as_str()).map(|s| s.to_string());
+                            break;
                         }
                     }
                 }
             }
-            let p = path.ok_or_else(|| {
-                ToolError::BadRequest("app not found; call apps.list first".to_string())
+
+            let p = chosen.ok_or_else(|| {
+                ToolError::BadRequest("app not found in allowlist; call apps.list first".to_string())
             })?;
+            // Extra extension defense-in-depth: only .lnk or .url shortcuts
+            let ext_ok = Path::new(&p)
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(|e| e.eq_ignore_ascii_case("lnk") || e.eq_ignore_ascii_case("url"))
+                .unwrap_or(false);
+            if !ext_ok || has_shell_metachar(&p) {
+                return Err(ToolError::Permission(
+                    "apps.open blocked: target is not an allowed Start Menu shortcut".to_string(),
+                ));
+            }
+            // Fail-closed permission + pause re-check right before launching.
+            ensure_allowed(state, "apps")?;
             win32::shell_open(&p).map_err(ToolError::Internal)?;
             Ok(json!({ "launched": p }))
         }
@@ -599,9 +731,11 @@ fn call_tool_impl(state: &Arc<AppState>, name: &str, args: &Value) -> Result<Val
         "screen.screenshot" => {
             let max_w = get_u64(args, "maxWidth", 1280) as u32;
             let q = get_u64(args, "quality", 70) as u8;
+            ensure_allowed(state, "screen_control")?;
             // Border window uses WDA_EXCLUDEFROMCAPTURE so it never appears in captures.
             let (data, fmt, w, h) =
                 win32::capture_screen(max_w, q, None).map_err(ToolError::Internal)?;
+            ensure_allowed(state, "screen_control")?;
             Ok(json!({
                 "format": fmt,
                 "width": w,
@@ -621,6 +755,7 @@ fn call_tool_impl(state: &Arc<AppState>, name: &str, args: &Value) -> Result<Val
                     let q = get_u64(args, "quality", cur_q as u64) as u8;
                     let (data, fmt, w, h) =
                         win32::capture_screen(want_w, q, None).map_err(ToolError::Internal)?;
+                    ensure_allowed(state, "screen_sharing")?;
                     return Ok(json!({
                         "format": fmt,
                         "width": w,
@@ -654,6 +789,7 @@ fn call_tool_impl(state: &Arc<AppState>, name: &str, args: &Value) -> Result<Val
                     "Screen Sharing is ON but no frame yet; wait a second and retry.".to_string(),
                 )
             })?;
+            ensure_allowed(state, "screen_sharing")?;
             Ok(json!({
                 "format": frame.format,
                 "width": frame.width,
@@ -676,6 +812,7 @@ fn call_tool_impl(state: &Arc<AppState>, name: &str, args: &Value) -> Result<Val
             let q = get_u64(args, "quality", 75) as u8;
             let (data, fmt, w, h) =
                 win32::capture_screen(max_w, q, Some(reg)).map_err(ToolError::Internal)?;
+            ensure_allowed(state, "screen_sharing")?;
             Ok(json!({
                 "format": fmt,
                 "width": w,
@@ -717,6 +854,7 @@ fn call_tool_impl(state: &Arc<AppState>, name: &str, args: &Value) -> Result<Val
         "screen.cursor_move" => {
             let x = clamp01(get_f64(args, "x", None)?);
             let y = clamp01(get_f64(args, "y", None)?);
+            ensure_allowed(state, "screen_control")?;
             let pos = win32::mouse_move_norm(x, y);
             Ok(json!({ "moved": { "x": x, "y": y }, "cursor": pos }))
         }
@@ -725,6 +863,7 @@ fn call_tool_impl(state: &Arc<AppState>, name: &str, args: &Value) -> Result<Val
             let x = clamp01(get_f64(args, "x", None)?);
             let y = clamp01(get_f64(args, "y", None)?);
             let btn = args.get("button").and_then(|v| v.as_str()).unwrap_or("left");
+            ensure_allowed(state, "screen_control")?;
             let pos = win32::mouse_click_norm(x, y, btn, 0, false, 60);
             Ok(json!({ "tapped": { "x": x, "y": y }, "cursor": pos }))
         }
@@ -735,6 +874,7 @@ fn call_tool_impl(state: &Arc<AppState>, name: &str, args: &Value) -> Result<Val
             let btn = args.get("button").and_then(|v| v.as_str()).unwrap_or("left");
             let double = get_bool(args, "double", false);
             let settle = get_u64(args, "settleMs", 60);
+            ensure_allowed(state, "screen_control")?;
             let pos = win32::mouse_click_norm(x, y, btn, 0, double, settle);
             let (px, py) = win32::norm_to_pixel(x, y);
             Ok(json!({
@@ -752,6 +892,7 @@ fn call_tool_impl(state: &Arc<AppState>, name: &str, args: &Value) -> Result<Val
             let wait_ms = get_u64(args, "waitMs", 450);
             let fg_before = win32::foreground_window();
             let hash_before = region_hash(x, y).map_err(ToolError::Internal)?;
+            ensure_allowed(state, "screen_control")?;
             let pos = win32::mouse_click_norm(x, y, btn, 0, double, settle);
             thread::sleep(Duration::from_millis(wait_ms));
             let hash_after = region_hash(x, y).map_err(ToolError::Internal)?;
@@ -783,6 +924,7 @@ fn call_tool_impl(state: &Arc<AppState>, name: &str, args: &Value) -> Result<Val
                 ));
             }
             let restore = get_bool(args, "restoreClipboard", true);
+            ensure_allowed(state, "screen_control")?;
             let method = win32::paste_text(text, restore);
             Ok(json!({ "pastedChars": text.chars().count(), "method": method }))
         }
@@ -791,6 +933,7 @@ fn call_tool_impl(state: &Arc<AppState>, name: &str, args: &Value) -> Result<Val
             let x = clamp01(get_f64(args, "x", Some(0.5))?);
             let y = clamp01(get_f64(args, "y", Some(0.5))?);
             let dy = get_i64(args, "dy", 600) as i32;
+            ensure_allowed(state, "screen_control")?;
             win32::mouse_scroll_norm(x, y, dy);
             Ok(json!({ "scrolled": { "x": x, "y": y, "dy": dy } }))
         }
@@ -815,7 +958,7 @@ fn call_tool_impl(state: &Arc<AppState>, name: &str, args: &Value) -> Result<Val
             for (i, step) in steps.iter().enumerate() {
                 let t0 = Instant::now();
                 let stype = step.get("type").and_then(|v| v.as_str()).unwrap_or("");
-                match run_one_action(step) {
+                match run_one_action(state, step) {
                     Ok(()) => {
                         completed += 1;
                         results.push(json!({
@@ -857,6 +1000,7 @@ fn call_tool_impl(state: &Arc<AppState>, name: &str, args: &Value) -> Result<Val
             let x = clamp01(get_f64(args, "x", None)?);
             let y = clamp01(get_f64(args, "y", None)?);
             let dur = get_u64(args, "durationMs", 600);
+            ensure_allowed(state, "screen_control")?;
             win32::mouse_click_norm(x, y, "left", dur, false, 60);
             Ok(json!({ "longPressed": { "x": x, "y": y } }))
         }
@@ -867,6 +1011,7 @@ fn call_tool_impl(state: &Arc<AppState>, name: &str, args: &Value) -> Result<Val
             let x2 = clamp01(get_f64(args, "x2", None)?);
             let y2 = clamp01(get_f64(args, "y2", None)?);
             let dur = get_u64(args, "durationMs", 300);
+            ensure_allowed(state, "screen_control")?;
             win32::mouse_drag_norm(x1, y1, x2, y2, dur);
             Ok(json!({ "swiped": true }))
         }
@@ -878,26 +1023,67 @@ fn call_tool_impl(state: &Arc<AppState>, name: &str, args: &Value) -> Result<Val
                     "text too long (max 5000 chars)".to_string(),
                 ));
             }
+            ensure_allowed(state, "screen_control")?;
             win32::type_text(text);
             Ok(json!({ "typedChars": text.chars().count() }))
         }
 
         "screen.key" => {
             let spec = get_str(args, "key");
+            ensure_allowed(state, "screen_control")?;
             win32::press_key(spec).map_err(ToolError::BadRequest)?;
             Ok(json!({ "pressed": spec }))
         }
 
         "screen.back" => {
+            ensure_allowed(state, "screen_control")?;
             win32::press_key("alt+left").map_err(ToolError::Internal)?;
             Ok(json!({ "action": "back" }))
         }
 
         "screen.home" => {
+            ensure_allowed(state, "screen_control")?;
             win32::press_key("win+d").map_err(ToolError::Internal)?;
             Ok(json!({ "action": "home" }))
         }
 
         _ => Err(ToolError::BadRequest(format!("unimplemented tool: {}", name))),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{format_capped_output, has_shell_metachar, read_pipe_capped};
+
+    #[test]
+    fn pipe_cap_counts_total_bytes() {
+        let data = vec![b'A'; 50_000];
+        let (kept, total) = read_pipe_capped(&data[..], 20_000);
+        assert_eq!(kept.len(), 20_000);
+        assert_eq!(total, 50_000);
+        let (txt, trunc) = format_capped_output(&kept, total, 20_000);
+        assert!(trunc);
+        assert!(txt.contains("50000 bytes total"));
+        assert!(txt.contains("truncated"));
+    }
+
+    #[test]
+    fn pipe_under_cap_not_truncated() {
+        let data = b"hello world";
+        let (kept, total) = read_pipe_capped(&data[..], 20_000);
+        let (txt, trunc) = format_capped_output(&kept, total, 20_000);
+        assert!(!trunc);
+        assert_eq!(txt, "hello world");
+    }
+
+    #[test]
+    fn rejects_shell_metachars() {
+        assert!(has_shell_metachar("calc.exe & whoami"));
+        assert!(has_shell_metachar("foo|bar"));
+        assert!(has_shell_metachar("foo;bar"));
+        assert!(has_shell_metachar("foo$(id)"));
+        assert!(!has_shell_metachar(
+            r"C:\ProgramData\Microsoft\Windows\Start Menu\Programs\Accessories\Notepad.lnk"
+        ));
     }
 }

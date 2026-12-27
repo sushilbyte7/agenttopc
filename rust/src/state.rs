@@ -1,14 +1,16 @@
-use crate::config::{load_config, new_pairing_code, save_config, Config};
+use crate::config::{
+    config_path, default_approved_folder, exe_dir, load_config, new_pairing_code,
+    old_appdata_config_path, save_config, Config,
+};
 use std::collections::{HashMap, VecDeque};
-use std::fs::{create_dir_all, OpenOptions};
-use std::io::Write;
-use std::path::Path;
+use std::fs::{create_dir_all, remove_file};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
-pub const PAUSED_ERROR: &str = "Screen sharing is PAUSED by the user on this PC. \
-No screen image is available until the user presses Resume Screen Share in the agent dashboard.";
+pub const PAUSED_ERROR: &str = "Paused by the user on this PC. \
+All agent actions are blocked until the user resumes.";
 
 #[derive(Clone)]
 pub struct CapturedFrame {
@@ -150,23 +152,72 @@ impl AppState {
     }
 
     pub fn log(&self, msg: impl AsRef<str>) {
-        let (hh, mm, ss, ymd) = format_now();
+        let (hh, mm, ss, _ymd) = format_now();
         let line = format!("{:02}:{:02}:{:02}  {}", hh, mm, ss, msg.as_ref());
         {
             let mut logs = self.logs.lock().unwrap();
             if logs.len() >= 400 {
                 logs.pop_front();
             }
-            logs.push_back(line.clone());
+            logs.push_back(line);
         }
         self.log_version.fetch_add(1, Ordering::Relaxed);
-        let folder = self.cfg.lock().unwrap().approved_folder.clone();
-        if create_dir_all(&folder).is_ok() {
-            let log_path = Path::new(&folder).join("activity-log.txt");
-            if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(log_path) {
-                let _ = writeln!(f, "{} {}", ymd, line);
+        // Activity log is strictly in-memory for the current session only (never persisted to disk).
+        self.notify_ui(WM_APP_REFRESH);
+    }
+
+    /// Delete any legacy or leftover activity-log.txt in agent/config/exe folders.
+    pub fn delete_legacy_activity_logs(&self) {
+        let mut dirs: Vec<PathBuf> = Vec::new();
+        dirs.push(PathBuf::from(self.cfg.lock().unwrap().approved_folder.clone()));
+        dirs.push(PathBuf::from(default_approved_folder()));
+        if let Some(p) = config_path().parent() {
+            dirs.push(p.to_path_buf());
+        }
+        if let Some(old_cfg) = old_appdata_config_path() {
+            if let Some(p) = old_cfg.parent() {
+                dirs.push(p.to_path_buf());
             }
         }
+        if let Ok(home) = std::env::var("USERPROFILE").or_else(|_| std::env::var("HOME")) {
+            dirs.push(PathBuf::from(home).join("UniversalBridgeFiles"));
+        }
+        dirs.push(exe_dir());
+        for dir in dirs {
+            let p = dir.join("activity-log.txt");
+            if p.exists() {
+                let _ = remove_file(p);
+            }
+        }
+    }
+
+    /// Turn EVERY permission OFF, clear paused, stop server, clear frames, and rotate pairing code.
+    pub fn emergency_disconnect(&self, source: &str) {
+        self.sharing_paused.store(false, Ordering::SeqCst);
+        {
+            let mut cfg = self.cfg.lock().unwrap();
+            for key in [
+                "files",
+                "apps",
+                "device",
+                "screen_control",
+                "screen_sharing",
+                "power",
+                "shell",
+            ] {
+                cfg.permissions.set(key, false);
+            }
+            cfg.pairing_code = new_pairing_code();
+            save_config(&cfg);
+        }
+        crate::server::stop_server(self);
+        self.clear_frame();
+        self.log(format!(
+            "EMERGENCY DISCONNECT ({}): server stopped, all permissions OFF, pairing code rotated.",
+            source
+        ));
+        self.notify_border();
+        self.notify_pill();
         self.notify_ui(WM_APP_REFRESH);
     }
 
@@ -240,11 +291,11 @@ impl AppState {
         if paused {
             self.clear_frame();
             self.log(format!(
-                "Screen sharing PAUSED by user ({}). Screen endpoints return 403.",
+                "PAUSED by user ({}). All agent actions return 403; permissions unchanged.",
                 source
             ));
         } else {
-            self.log(format!("Screen sharing RESUMED by user ({}).", source));
+            self.log(format!("RESUMED by user ({}).", source));
         }
         self.notify_border();
         self.notify_pill();

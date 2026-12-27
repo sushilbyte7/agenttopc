@@ -2425,21 +2425,23 @@ fn handle_click(hwnd: HWND, ctx: &mut UiCtx, id: HitId) {
             updater::download_and_install_async(ctx.state.clone());
         }
         HitId::EmergencyDisconnect => {
-            ctx.state.sharing_paused.store(false, Ordering::SeqCst);
-            for k in ["screen_control", "screen_sharing"] {
+            for k in [
+                "files",
+                "apps",
+                "device",
+                "screen_control",
+                "screen_sharing",
+                "power",
+                "shell",
+            ] {
                 ctx.toggle_anims
                     .entry(HitId::Perm(k))
                     .or_insert_with(|| SpringVal::new(0.0, TOGGLE_OMEGA, TOGGLE_ZETA))
                     .set_target(0.0, TOGGLE_OMEGA, TOGGLE_ZETA);
             }
-            ctx.state.set_perm("screen_control", false);
-            ctx.state.set_perm("screen_sharing", false);
-            stop_server(&ctx.state);
-            ctx.state.regenerate_code();
-            ctx.state.notify_pill();
-            ctx.state
-                .log("EMERGENCY DISCONNECT: server stopped, sharing+control OFF, code regenerated.");
-            show_toast(hwnd, ctx, "Disconnected & code changed");
+            ensure_anim_timer(hwnd, ctx);
+            ctx.state.emergency_disconnect("dashboard");
+            show_toast(hwnd, ctx, "Disconnected — all permissions off");
             update_tray_tooltip(hwnd, ctx);
         }
         HitId::KillSwitch => quit_completely(hwnd, ctx, "dashboard kill switch"),
@@ -2455,6 +2457,7 @@ fn quit_completely(hwnd: HWND, ctx: &mut UiCtx, source: &str) {
     ctx.state.set_perm("screen_control", false);
     ctx.state.set_perm("screen_sharing", false);
     stop_server(&ctx.state);
+    ctx.state.delete_legacy_activity_logs();
     ctx.state
         .log(format!("EXIT ({}): shutting down completely.", source));
     remove_tray_icon(hwnd, ctx);
