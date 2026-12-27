@@ -1552,9 +1552,9 @@ fn draw_plug_connect(
     }
     let mask_ref = mask_opt.as_ref();
 
-    // Map SVG viewBox 120x64 into left portion of button
+    // Map SVG viewBox 120x64 into left portion of button (wire exits cleanly from left edge)
     let svg_k = bh_s / 64.0;
-    let svg_tx = bx_s + 3.0 * s * sc;
+    let svg_tx = bx_s + 4.0 * s * sc;
     let svg_ty = by_s;
     let base_xf = Transform::from_scale(svg_k, svg_k).post_translate(svg_tx, svg_ty);
 
@@ -1732,11 +1732,12 @@ fn draw_plug_connect(
         }
     }
 
-    // Vertical sliding label: "Start Bridge" (disconnected) <-> "Bridge active" (connected, mint)
-    let lbl_x = bx_s + 94.0 * s * sc;
+    // Vertical sliding label: "Connect" (disconnected) <-> "Connected" (connected, mint)
+    // Right after cableR tip (x=117.25 in SVG coords) with tight 7px gap and balanced right padding
+    let lbl_x = svg_tx + 117.25 * svg_k + 7.0 * s * sc;
     let lbl_h = 22.0 * s * sc;
     let lbl_y = by_s + (bh_s - lbl_h) * 0.5;
-    let lbl_w = (bx_s + bw_s - 10.0 * s * sc - lbl_x).max(0.0);
+    let lbl_w = (bx_s + bw_s - 6.0 * s * sc - lbl_x).max(0.0);
     let lbl_clip = Some((lbl_x, lbl_y, lbl_w, lbl_h));
     let base_y = lbl_y + lbl_h * 0.72;
     let off_dy = -1.05 * lbl_h * plug.label.x;
@@ -1749,7 +1750,7 @@ fn draw_plug_connect(
         13.0 * s * sc,
         lbl_x,
         base_y + off_dy,
-        "Start Bridge",
+        "Connect",
         TEXT_PRIMARY,
         0.0,
         lbl_clip,
@@ -1762,7 +1763,7 @@ fn draw_plug_connect(
         13.0 * s * sc,
         lbl_x,
         base_y + on_dy,
-        "Bridge active",
+        "Connected",
         MINT,
         0.0,
         lbl_clip,
@@ -1785,9 +1786,13 @@ fn render_page_content(ctx: &mut UiCtx, cw: u32, ch: u32, s: f32, main_x_abs: f3
 
     match ctx.active_page {
         Page::General => {
-            // Header row: "General" + Plug to connect (Start Bridge / Bridge active)
-            let plug_w = 212.0 * s;
+            // Header row: "General" + Plug to connect ("Connect" / "Connected"), hugging content symmetrically
             let plug_h = 46.0 * s;
+            let svg_k_base = plug_h / 64.0;
+            let lbl_max_w = measure_text(&ctx.fonts, &mut ctx.glyph_cache, 2, 13.0 * s, "Connect", 0.0)
+                .max(measure_text(&ctx.fonts, &mut ctx.glyph_cache, 2, 13.0 * s, "Connected", 0.0));
+            // Left visual offset to disconnected jack boot (4 + 9*svg_k ≈ 10.5px) matches right padding (11px)
+            let plug_w = (4.0 * s + 117.25 * svg_k_base + 7.0 * s + lbl_max_w + 11.0 * s).ceil();
             let plug_x = pad_x + iw - plug_w;
             let plug_y = y;
             draw_text(
