@@ -1,5 +1,12 @@
 # Changelog
 
+## v1.2.1
+
+- Compact default window (760x534).
+- New copy icon.
+- Internal name cleanup.
+- README guide.
+
 ## v1.2.0
 
 Replaced the Python app with the native Rust desktop app at the repo root.
