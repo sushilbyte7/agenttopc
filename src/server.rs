@@ -76,7 +76,7 @@ fn handle_request(state: Arc<AppState>, mut req: Request) {
                     req,
                     200,
                     json!({
-                        "name": "universal-bridge-desktop",
+                        "name": "muse-connect-desktop",
                         "version": VERSION,
                         "tools": tools_list(),
                     }),
