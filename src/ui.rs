@@ -96,13 +96,13 @@ const PROG_FILL: (u8, u8, u8, u8) = (47, 107, 85, 255); // #2f6b55
 const DISABLED_BG: (u8, u8, u8, u8) = (28, 32, 35, 145);
 const DISABLED_FG: (u8, u8, u8, u8) = (126, 134, 138, 170);
 
-// Compact window layout (fits General, ALL 7 Permissions rows, and About with zero dead empty space!)
-const BASE_CLIENT_W: f32 = 880.0;
-const BASE_CLIENT_H: f32 = 548.0;
+// Compact window layout: default width = locked min width; default/min height fits all 7 Permissions rows cleanly.
+const BASE_CLIENT_W: f32 = 760.0;
+const BASE_CLIENT_H: f32 = 534.0;
 const SIDEBAR_W: f32 = 216.0;
 const CAPTION_H: f32 = 34.0;
 const MIN_WIN_W: f32 = 760.0;
-const MIN_WIN_H: f32 = 480.0;
+const MIN_WIN_H: f32 = 534.0;
 const LOG_DRAWER_EXTRA_H: f32 = 152.0;
 
 // Spring parameters (mass-1 damped harmonic oscillator)
@@ -1741,7 +1741,7 @@ fn render_page_content(ctx: &mut UiCtx, cw: u32, ch: u32, s: f32, main_x_abs: f3
                 );
                 y += rh + 7.0 * s;
             }
-            y += 14.0 * s;
+            y += 6.0 * s;
         }
 
         Page::About => {
@@ -3138,8 +3138,8 @@ pub fn create_dashboard_window(state: Arc<AppState>) -> HWND {
     let (wl, wt, wr, wb) = work_area();
     let wa_w = wr - wl;
     let wa_h = wb - wt;
-    let init_w = 880.min(wa_w - 40);
-    let init_h = 548.min(wa_h - 40);
+    let init_w = (BASE_CLIENT_W as i32).min(wa_w - 40);
+    let init_h = (BASE_CLIENT_H as i32).min(wa_h - 40);
 
     let mut toggle_anims = HashMap::new();
     for key in [
