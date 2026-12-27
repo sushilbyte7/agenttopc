@@ -9,7 +9,7 @@
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/version-1.2.0-7ee2b8" alt="Version 1.2.0">
+  <img src="https://img.shields.io/badge/version-1.2.1-7ee2b8" alt="Version 1.2.1">
   <img src="https://img.shields.io/badge/platform-Windows%2010%20%2F%2011-0c1012" alt="Windows 10 / 11">
   <img src="https://img.shields.io/badge/license-MIT-0c1012" alt="MIT license">
 </p>
@@ -334,7 +334,7 @@ ISCC.exe installer\MuseConnect.iss
 Output installer: `installer\MuseConnect-Setup.exe` (the Setup file).
 
 Releases are built automatically by GitHub Actions: pushing a version tag
-(for example `v1.2.0`) builds both files on a Windows runner and publishes
+(for example `v1.2.1`) builds both files on a Windows runner and publishes
 the GitHub release with them attached. The tag must match the version in
 `Cargo.toml`.
 
