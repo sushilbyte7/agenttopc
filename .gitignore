@@ -17,3 +17,5 @@ UniversalBridgeFiles/
 
 # Rust build output
 rust/target/
+
+rust/installer/*.exe

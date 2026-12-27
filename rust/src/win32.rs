@@ -613,4 +613,60 @@ pub fn local_ips() -> Vec<String> {
     ips
 }
 
+/// Opens the native Windows folder picker dialog (per-user, no extra dependencies).
+/// Returns the selected folder path, or None if cancelled.
+pub fn pick_folder(owner_hwnd: isize, title: &str) -> Option<String> {
+    #[repr(C)]
+    struct BrowseInfoW {
+        hwnd_owner: isize,
+        pidl_root: *const core::ffi::c_void,
+        display_name: *mut u16,
+        title: *const u16,
+        flags: u32,
+        callback: usize,
+        lparam: isize,
+        image: i32,
+    }
+    extern "system" {
+        fn SHBrowseForFolderW(bi: *mut BrowseInfoW) -> *mut core::ffi::c_void;
+        fn SHGetPathFromIDListW(pidl: *const core::ffi::c_void, path: *mut u16) -> i32;
+        fn CoTaskMemFree(pv: *mut core::ffi::c_void);
+    }
+    const BIF_RETURNONLYFSDIRS: u32 = 0x0001;
+    const BIF_NEWDIALOGSTYLE: u32 = 0x0040;
+    const BIF_EDITBOX: u32 = 0x0010;
+
+    let mut display_buf = [0u16; 260];
+    let title_w = wide(title);
+    let mut bi = BrowseInfoW {
+        hwnd_owner: owner_hwnd,
+        pidl_root: std::ptr::null(),
+        display_name: display_buf.as_mut_ptr(),
+        title: title_w.as_ptr(),
+        flags: BIF_RETURNONLYFSDIRS | BIF_NEWDIALOGSTYLE | BIF_EDITBOX,
+        callback: 0,
+        lparam: 0,
+        image: 0,
+    };
+    unsafe {
+        let pidl = SHBrowseForFolderW(&mut bi);
+        if pidl.is_null() {
+            return None;
+        }
+        let mut path_buf = [0u16; 1024];
+        let ok = SHGetPathFromIDListW(pidl, path_buf.as_mut_ptr());
+        CoTaskMemFree(pidl);
+        if ok == 0 {
+            return None;
+        }
+        let len = path_buf.iter().position(|&c| c == 0).unwrap_or(path_buf.len());
+        let s = String::from_utf16_lossy(&path_buf[..len]);
+        if s.trim().is_empty() {
+            None
+        } else {
+            Some(s)
+        }
+    }
+}
+
 pub fn _unused_size_hint(_s: SIZE) {}

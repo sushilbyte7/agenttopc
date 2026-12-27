@@ -1,8 +1,7 @@
-use crate::config::APP_NAME;
 use crate::server::stop_server;
 use crate::state::{AppState, WM_APP_PILL_SYNC, WM_APP_REFRESH};
 use crate::ui::{FONT_BODY_BOLD_BYTES, FONT_BODY_BYTES, FONT_DISPLAY_BYTES};
-use crate::win32::{clipboard_set_text, screen_size, wide};
+use crate::win32::{screen_size, wide};
 use fontdue::{Font, FontSettings};
 use std::collections::HashMap;
 use std::sync::atomic::Ordering;
@@ -35,8 +34,8 @@ const ANIM_TICK_MS: u32 = 16;
 // Base logical sizes (multiplied by DPI scale)
 const PILL_BASE_W: f32 = 388.0;
 const PILL_BASE_H: f32 = 54.0;
-// Panel contents: 10 (top gap) + 32 (status) + 10 + 36 (btn1) + 8 + 36 (btn2) + 8 + 36 (btn3) + 14 (bottom pad) = 190
-const PANEL_EXTRA_H: f32 = 190.0;
+// Panel contents: 10 (top gap) + 32 (status) + 10 + 36 (pause) + 8 + 36 (open dash) + 14 (bottom pad) = 146
+const PANEL_EXTRA_H: f32 = 146.0;
 
 // Smooth palette (exact values matching dashboard & inspected Smooth screenshot)
 const BG_HEX_BGR: u32 = 0x000A_0D0A; // #0a0d0a BGR COLORREF
@@ -152,7 +151,6 @@ enum HitId {
     PauseBtn,
     StopBtn,
     PanelPause,
-    PanelCopyInfo,
     PanelOpenDash,
 }
 
@@ -888,30 +886,6 @@ fn render_pill(ctx: &mut PillCtx) -> Option<Pixmap> {
         );
 
         let by2 = by1 + bh + 8.0 * s;
-        let (h_ci, p_ci) = get_anim(ctx, HitId::PanelCopyInfo);
-        draw_button(
-            &mut pm,
-            &mut ctx.hits,
-            &ctx.fonts,
-            &mut ctx.glyph_cache,
-            h_ci,
-            p_ci,
-            HitId::PanelCopyInfo,
-            pad,
-            by2,
-            inner_w,
-            bh,
-            9.0 * s,
-            "Copy connect info",
-            12.0 * s,
-            SECONDARY,
-            SECONDARY_HOVER,
-            SECONDARY_PRESS,
-            TEXT_PRIMARY,
-            true,
-        );
-
-        let by3 = by2 + bh + 8.0 * s;
         let (h_od, p_od) = get_anim(ctx, HitId::PanelOpenDash);
         draw_button(
             &mut pm,
@@ -922,7 +896,7 @@ fn render_pill(ctx: &mut PillCtx) -> Option<Pixmap> {
             p_od,
             HitId::PanelOpenDash,
             pad,
-            by3,
+            by2,
             inner_w,
             bh,
             9.0 * s,
@@ -1086,22 +1060,6 @@ fn handle_click(hwnd: HWND, ctx: &mut PillCtx, id: HitId) {
             );
             ctx.state.notify_border();
             ctx.state.notify_ui(WM_APP_REFRESH);
-        }
-        HitId::PanelCopyInfo => {
-            let port = ctx.state.cfg.lock().unwrap().port;
-            let code = ctx.state.pairing_code();
-            let mut lines = vec![
-                format!("Connect to {} (PC):", APP_NAME),
-                format!("Pairing code: {}", code),
-            ];
-            for ip in ctx.state.cached_ips.lock().unwrap().iter() {
-                lines.push(format!("http://{}:{}", ip, port));
-            }
-            lines.push("Header: X-Bridge-Token: <pairing code>".to_string());
-            clipboard_set_text(&lines.join("\n"));
-            ctx.state.log("Connect info copied to clipboard.");
-            ctx.toast = Some(("Connect info copied".to_string(), Instant::now()));
-            ensure_timer(hwnd, ctx);
         }
         HitId::PanelOpenDash => {
             let dash = *ctx.state.ui_hwnd.lock().unwrap();

@@ -7,6 +7,7 @@ mod server;
 mod state;
 mod tools;
 mod ui;
+mod updater;
 mod win32;
 
 use config::{APP_ID, APP_NAME, VERSION};
@@ -75,6 +76,7 @@ fn main() {
         let _ = SetCurrentProcessExplicitAppUserModelID(wide(APP_ID).as_ptr());
     }
 
+    updater::cleanup_old_exe();
     let state = AppState::new();
     let _ = state.approved_folder();
     state.log(format!("{} v{} (Rust) started.", APP_NAME, VERSION));
@@ -90,6 +92,9 @@ fn main() {
 
     // Start background capture worker (idle until screen_sharing is ON)
     server::start_capture_thread(state.clone());
+
+    // Start silent update check scheduler (startup + every 24h when enabled)
+    updater::start_update_scheduler(state.clone());
 
     // Register global Ctrl+Alt+K kill switch hotkey
     spawn_killswitch_hotkey(state.clone());

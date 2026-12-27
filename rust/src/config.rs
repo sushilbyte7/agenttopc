@@ -85,9 +85,15 @@ pub struct Config {
     pub permissions: Permissions,
     #[serde(default)]
     pub autostart_bridge: bool,
+    #[serde(default = "default_true")]
+    pub check_updates: bool,
     /// Preserve any unknown non-legacy keys from Python config without error.
     #[serde(flatten)]
     pub extra: HashMap<String, Value>,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 fn default_port() -> u16 {
@@ -107,7 +113,7 @@ fn user_home() -> String {
         .unwrap_or_else(|_| ".".to_string())
 }
 
-fn default_approved_folder() -> String {
+pub fn default_approved_folder() -> String {
     Path::new(&user_home())
         .join(NEW_APPROVED_FOLDER_NAME)
         .to_string_lossy()
@@ -157,6 +163,7 @@ impl Default for Config {
             approved_folder: default_approved_folder(),
             permissions: Permissions::default(),
             autostart_bridge: false,
+            check_updates: true,
             extra: HashMap::new(),
         }
     }

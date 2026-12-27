@@ -68,6 +68,28 @@ impl AuthRateLimiter {
     }
 }
 
+#[derive(Clone, Debug)]
+pub struct UpdateInfo {
+    pub version: String,
+    pub html_url: String,
+    pub download_url: String,
+    pub size: u64,
+}
+
+#[derive(Clone, Debug)]
+pub enum UpdateStatus {
+    Idle,
+    Checking,
+    UpToDate,
+    Available(UpdateInfo),
+    Downloading {
+        version: String,
+        downloaded: u64,
+        total: u64,
+    },
+    Error(String),
+}
+
 pub struct AppState {
     pub cfg: Mutex<Config>,
     pub server_running: AtomicBool,
@@ -88,6 +110,8 @@ pub struct AppState {
     pub pill_hwnd: Mutex<isize>,
     pub server_handle: Mutex<Option<Arc<tiny_http::Server>>>,
     pub cached_ips: Mutex<Vec<String>>,
+    pub update_status: Mutex<UpdateStatus>,
+    pub available_update: Mutex<Option<UpdateInfo>>,
 }
 
 pub const WM_APP_REFRESH: u32 = 0x8000 + 42;
@@ -120,6 +144,8 @@ impl AppState {
             pill_hwnd: Mutex::new(0),
             server_handle: Mutex::new(None),
             cached_ips: Mutex::new(Vec::new()),
+            update_status: Mutex::new(UpdateStatus::Idle),
+            available_update: Mutex::new(None),
         })
     }
 
