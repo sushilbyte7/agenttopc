@@ -32,32 +32,32 @@ const ANIM_TIMER_ID: usize = 11;
 const ANIM_TICK_MS: u32 = 16;
 
 // Base logical sizes (multiplied by DPI scale)
-const PILL_BASE_W: f32 = 388.0;
-const PILL_BASE_H: f32 = 54.0;
-// Panel contents: 10 (top gap) + 32 (status) + 10 + 36 (pause) + 8 + 36 (open dash) + 14 (bottom pad) = 146
-const PANEL_EXTRA_H: f32 = 146.0;
+const PILL_BASE_W: f32 = 340.0;
+const PILL_BASE_H: f32 = 46.0;
+// Compact expanded panel: 10 (top gap) + 38 (side-by-side buttons) + 12 (bottom pad) = 60
+const PANEL_EXTRA_H: f32 = 60.0;
 
-// Smooth palette (exact values matching dashboard & inspected Smooth screenshot)
-const BG_HEX_BGR: u32 = 0x000A_0D0A; // #0a0d0a BGR COLORREF
-const BG_GLASS: (u8, u8, u8, u8) = (10, 13, 10, 232); // deep black with Acrylic blur
-const CARD_SURFACE: (u8, u8, u8, u8) = (25, 29, 25, 240); // #191d19
-const SECONDARY: (u8, u8, u8, u8) = (36, 40, 36, 244);
-const SECONDARY_HOVER: (u8, u8, u8, u8) = (50, 56, 50, 248);
-const SECONDARY_PRESS: (u8, u8, u8, u8) = (28, 32, 28, 248);
-const MINT: (u8, u8, u8, u8) = (129, 218, 133, 255); // #81da85
-const MINT_HOVER: (u8, u8, u8, u8) = (150, 228, 154, 255);
-const MINT_PRESS: (u8, u8, u8, u8) = (106, 196, 110, 255);
-const MINT_INK: (u8, u8, u8, u8) = (16, 16, 20, 255); // #101014
-const TEXT_PRIMARY: (u8, u8, u8, u8) = (246, 246, 248, 255); // #f6f6f8
-const TEXT_DIM: (u8, u8, u8, u8) = (255, 255, 255, 168); // white @ 0.66
-const ROW_DIVIDER: (u8, u8, u8, u8) = (255, 255, 255, 18);
-const PAUSED_GREY: (u8, u8, u8, u8) = (142, 146, 142, 255);
-const PAUSED_OUTLINE: (u8, u8, u8, u8) = (112, 116, 112, 175);
-const STOP_BTN: (u8, u8, u8, u8) = (206, 54, 54, 255);
-const STOP_BTN_HOVER: (u8, u8, u8, u8) = (224, 72, 72, 255);
-const STOP_BTN_PRESS: (u8, u8, u8, u8) = (176, 40, 40, 255);
-const DISABLED_BG: (u8, u8, u8, u8) = (30, 34, 30, 200);
-const DISABLED_FG: (u8, u8, u8, u8) = (110, 116, 110, 255);
+// Design palette (from HTML design Surfaces board)
+const BG_HEX_BGR: u32 = 0x001E_1B16; // #161b1e BGR COLORREF
+const BG_GLASS: (u8, u8, u8, u8) = (22, 27, 30, 238); // #161b1e with Acrylic blur
+const SECONDARY: (u8, u8, u8, u8) = (38, 43, 46, 240); // #ffffff14 over #161b1e
+const SECONDARY_HOVER: (u8, u8, u8, u8) = (52, 58, 62, 246);
+const SECONDARY_PRESS: (u8, u8, u8, u8) = (30, 35, 38, 248);
+const SECONDARY_BORDER: (u8, u8, u8, u8) = (255, 255, 255, 34); // #ffffff22
+const MINT: (u8, u8, u8, u8) = (126, 226, 184, 255); // #7ee2b8
+const MINT_HOVER: (u8, u8, u8, u8) = (146, 236, 198, 255);
+const MINT_PRESS: (u8, u8, u8, u8) = (102, 204, 162, 255);
+const MINT_INK: (u8, u8, u8, u8) = (6, 35, 26, 255); // #06231a
+const TEXT_PRIMARY: (u8, u8, u8, u8) = (255, 255, 255, 255);
+const TEXT_DIM: (u8, u8, u8, u8) = (163, 173, 177, 255); // #a3adb1
+const ROW_DIVIDER: (u8, u8, u8, u8) = (255, 255, 255, 23); // #ffffff17
+const PAUSED_GREY: (u8, u8, u8, u8) = (154, 160, 164, 255); // #9aa0a4
+const PILL_BORDER: (u8, u8, u8, u8) = (255, 255, 255, 42); // #ffffff2a
+const STOP_BTN: (u8, u8, u8, u8) = (201, 53, 63, 255); // #c9353f
+const STOP_BTN_HOVER: (u8, u8, u8, u8) = (220, 70, 80, 255);
+const STOP_BTN_PRESS: (u8, u8, u8, u8) = (172, 42, 50, 255);
+const DISABLED_BG: (u8, u8, u8, u8) = (32, 36, 39, 190);
+const DISABLED_FG: (u8, u8, u8, u8) = (118, 126, 130, 255);
 
 // Spring parameters (same feel as dashboard)
 const FEEDBACK_OMEGA: f32 = 32.0;
@@ -184,6 +184,7 @@ struct PillCtx {
     has_pos: bool,
     visible: bool,
     expanded: bool,
+    expand_up: bool,
     expand_anim: SpringVal,
     pause_mix: SpringVal, // 0.0 = active mint, 1.0 = paused grey
     drag_active: bool,
@@ -693,25 +694,28 @@ fn render_pill(ctx: &mut PillCtx) -> Option<Pixmap> {
     let hf = h as f32;
     let bar_h = PILL_BASE_H * s;
     let mix = ctx.pause_mix.pos.clamp(0.0, 1.0); // 0 = active mint, 1 = paused grey
+    let panel_h = (hf - bar_h).max(0.0);
+    let bar_y = if ctx.expand_up { panel_h } else { 0.0 };
+    let panel_y = if ctx.expand_up { 0.0 } else { bar_h };
 
-    // Thin outer border: mint (#81da85) when active, calm grey when paused (matches border state!)
-    let border_col = lerp_col((MINT.0, MINT.1, MINT.2, 200), PAUSED_OUTLINE, mix);
-    stroke_rrect(&mut pm, 0.5, 0.5, wf - 1.0, hf - 1.0, 9.0 * s, 1.4, border_col);
+    // Thin outer border matching HTML design (#ffffff2a)
+    let corner_r = if hf > bar_h + 6.0 * s { 14.0 * s } else { 10.0 * s };
+    stroke_rrect(&mut pm, 0.5, 0.5, wf - 1.0, hf - 1.0, corner_r, 1.15, PILL_BORDER);
 
-    // Status dot: mint when active, calm grey when paused
+    // Status dot: mint (#7ee2b8) when active, calm grey (#9aa0a4) when paused
     let dot_col = lerp_col(MINT, PAUSED_GREY, mix);
-    let dot_r = 4.5 * s;
+    let dot_r = 4.0 * s;
     fill_rrect(
         &mut pm,
-        18.0 * s,
-        bar_h * 0.5 - dot_r,
+        16.0 * s,
+        bar_y + bar_h * 0.5 - dot_r,
         dot_r * 2.0,
         dot_r * 2.0,
         dot_r,
         dot_col,
     );
 
-    // Status label (or brief toast after Copy connect info)
+    // Status label (compact "Sharing" or "PAUSED - screen hidden")
     let paused = ctx.state.sharing_paused.load(Ordering::SeqCst);
     let label = if let Some((msg, at)) = &ctx.toast {
         if at.elapsed().as_secs_f32() < 1.8 {
@@ -725,66 +729,94 @@ fn render_pill(ctx: &mut PillCtx) -> Option<Pixmap> {
     let status_txt = if !label.is_empty() {
         label
     } else if paused {
-        "PAUSED • screen hidden"
+        "PAUSED - screen hidden"
     } else {
-        "Sharing active"
+        "Sharing"
     };
     let text_col = if !label.is_empty() {
         MINT
     } else {
-        lerp_col(TEXT_PRIMARY, PAUSED_GREY, mix * 0.55)
+        lerp_col(TEXT_PRIMARY, PAUSED_GREY, mix * 0.45)
     };
     draw_text(
         &mut pm,
         &ctx.fonts,
         &mut ctx.glyph_cache,
-        0,
-        13.5 * s,
-        36.0 * s,
-        bar_h * 0.5 + 4.8 * s,
+        2,
+        12.5 * s,
+        32.0 * s,
+        bar_y + bar_h * 0.5 + 4.3 * s,
         status_txt,
         text_col,
     );
 
-    // Subtle chevron indicating click-to-expand panel
-    let chev_angle = ctx.expand_anim.pos.clamp(0.0, 1.0) * std::f32::consts::FRAC_PI_2;
-    let chev_x = wf - 108.0 * s;
+    // Subtle chevron indicating expand/collapse direction (^ when opening upward, v downward)
+    let base_angle = if ctx.expand_up {
+        -std::f32::consts::FRAC_PI_2
+    } else {
+        std::f32::consts::FRAC_PI_2
+    };
+    let chev_angle = base_angle
+        + if ctx.expand_up {
+            ctx.expand_anim.pos.clamp(0.0, 1.0) * std::f32::consts::PI
+        } else {
+            -ctx.expand_anim.pos.clamp(0.0, 1.0) * std::f32::consts::PI
+        };
+    let chev_x = wf - 92.0 * s;
     let (h_body, _) = get_anim(ctx, HitId::PillBody);
     let chev_col = lerp_col(TEXT_DIM, TEXT_PRIMARY, h_body);
-    draw_chevron(&mut pm, chev_x, bar_h * 0.5, 4.8 * s, chev_angle, chev_col, 1.6 * s);
+    draw_chevron(
+        &mut pm,
+        chev_x,
+        bar_y + bar_h * 0.5,
+        4.4 * s,
+        chev_angle,
+        chev_col,
+        1.5 * s,
+    );
 
     // Pause / Resume circular button
-    let btn_d = 34.0 * s;
-    let btn_y = (bar_h - btn_d) * 0.5;
-    let pause_x = wf - 86.0 * s;
+    let btn_d = 30.0 * s;
+    let btn_y = bar_y + (bar_h - btn_d) * 0.5;
+    let pause_x = wf - 74.0 * s;
     let (h_p, p_p) = get_anim(ctx, HitId::PauseBtn);
     let sc_p = (1.0 - PRESS_SHRINK * p_p).clamp(0.90, 1.02);
     let pcx = pause_x + btn_d * 0.5;
     let pcy = btn_y + btn_d * 0.5;
     let pd = btn_d * sc_p;
-    let p_base = lerp_col(SECONDARY, (46, 50, 46, 245), mix);
-    let p_hov = lerp_col(SECONDARY_HOVER, (64, 68, 64, 248), mix);
-    let p_bg = lerp_col(lerp_col(p_base, p_hov, h_p), SECONDARY_PRESS, p_p.clamp(0.0, 1.0));
+    let p_bg = lerp_col(
+        lerp_col(SECONDARY, SECONDARY_HOVER, h_p),
+        SECONDARY_PRESS,
+        p_p.clamp(0.0, 1.0),
+    );
     fill_rrect(&mut pm, pcx - pd * 0.5, pcy - pd * 0.5, pd, pd, pd * 0.5, p_bg);
+    stroke_rrect(
+        &mut pm,
+        pcx - pd * 0.5,
+        pcy - pd * 0.5,
+        pd,
+        pd,
+        pd * 0.5,
+        1.0,
+        SECONDARY_BORDER,
+    );
     if paused {
-        // Play triangle (Resume)
-        let r = 5.5 * s * sc_p;
+        let r = 4.8 * s * sc_p;
         fill_poly(
             &mut pm,
             &[(pcx - r * 0.65, pcy - r), (pcx - r * 0.65, pcy + r), (pcx + r * 0.95, pcy)],
             TEXT_PRIMARY,
         );
     } else {
-        // Pause bars (||)
-        let bw = 3.6 * s * sc_p;
-        let bh = 12.0 * s * sc_p;
-        let gap = 2.6 * s * sc_p;
+        let bw = 3.0 * s * sc_p;
+        let bh = 10.5 * s * sc_p;
+        let gap = 2.4 * s * sc_p;
         fill_rrect(&mut pm, pcx - gap * 0.5 - bw, pcy - bh * 0.5, bw, bh, 1.0, TEXT_PRIMARY);
         fill_rrect(&mut pm, pcx + gap * 0.5, pcy - bh * 0.5, bw, bh, 1.0, TEXT_PRIMARY);
     }
 
     // Stop (Emergency Disconnect) circular red button
-    let stop_x = wf - 44.0 * s;
+    let stop_x = wf - 38.0 * s;
     let (h_s, p_s) = get_anim(ctx, HitId::StopBtn);
     let sc_s = (1.0 - PRESS_SHRINK * p_s).clamp(0.90, 1.02);
     let scx = stop_x + btn_d * 0.5;
@@ -796,14 +828,14 @@ fn render_pill(ctx: &mut PillCtx) -> Option<Pixmap> {
         p_s.clamp(0.0, 1.0),
     );
     fill_rrect(&mut pm, scx - sd * 0.5, scy - sd * 0.5, sd, sd, sd * 0.5, s_bg);
-    let sq = 10.5 * s * sc_s;
-    fill_rrect(&mut pm, scx - sq * 0.5, scy - sq * 0.5, sq, sq, 2.0 * s, TEXT_PRIMARY);
+    let sq = 9.0 * s * sc_s;
+    fill_rrect(&mut pm, scx - sq * 0.5, scy - sq * 0.5, sq, sq, 1.8 * s, TEXT_PRIMARY);
 
     // Hit boxes (PillBody covers left area so clicking/dragging works cleanly)
     ctx.hits.push(HitRect {
         id: HitId::PillBody,
         x: 0.0,
-        y: 0.0,
+        y: bar_y,
         w: pause_x - 4.0 * s,
         h: bar_h,
     });
@@ -822,42 +854,18 @@ fn render_pill(ctx: &mut PillCtx) -> Option<Pixmap> {
         h: btn_d + 4.0 * s,
     });
 
-    // --- Expandable control panel ---
-    if hf > bar_h + 14.0 * s {
-        fill_rect(&mut pm, 14.0 * s, bar_h, wf - 28.0 * s, 1.0, ROW_DIVIDER);
-        let pad = 14.0 * s;
+    // --- Compact expandable panel (side-by-side Pause/Resume + Open dashboard!) ---
+    if panel_h > 14.0 * s {
+        let div_y = if ctx.expand_up { panel_h - 1.0 } else { bar_h };
+        fill_rect(&mut pm, 12.0 * s, div_y, wf - 24.0 * s, 1.0, ROW_DIVIDER);
+        let pad = 12.0 * s;
+        let gap = 8.0 * s;
         let inner_w = wf - pad * 2.0;
-
-        // Status card row
-        let running = ctx.state.server_running.load(Ordering::SeqCst);
+        let bw = (inner_w - gap) * 0.5;
+        let bh = 38.0 * s;
+        let by = panel_y + (panel_h - bh) * 0.5;
         let sharing_on = ctx.state.perm("screen_sharing");
-        let panel_status = format!(
-            "{}  •  {}",
-            if running { "Bridge active" } else { "Bridge stopped" },
-            if paused {
-                "PAUSED — screen hidden"
-            } else if sharing_on {
-                "Screen sharing on"
-            } else {
-                "Screen sharing off"
-            }
-        );
-        let st_y = bar_h + 10.0 * s;
-        fill_rrect(&mut pm, pad, st_y, inner_w, 32.0 * s, 8.0 * s, CARD_SURFACE);
-        draw_text(
-            &mut pm,
-            &ctx.fonts,
-            &mut ctx.glyph_cache,
-            2,
-            11.5 * s,
-            pad + 12.0 * s,
-            st_y + 20.5 * s,
-            &panel_status,
-            if paused { PAUSED_GREY } else { TEXT_PRIMARY },
-        );
 
-        let by1 = st_y + 42.0 * s;
-        let bh = 36.0 * s;
         let (h_pp, p_pp) = get_anim(ctx, HitId::PanelPause);
         draw_button(
             &mut pm,
@@ -868,15 +876,11 @@ fn render_pill(ctx: &mut PillCtx) -> Option<Pixmap> {
             p_pp,
             HitId::PanelPause,
             pad,
-            by1,
-            inner_w,
+            by,
+            bw,
             bh,
-            9.0 * s,
-            if paused {
-                "Resume screen share"
-            } else {
-                "Pause screen share"
-            },
+            10.0 * s,
+            if paused { "Resume" } else { "Pause" },
             12.0 * s,
             if paused { MINT } else { SECONDARY },
             if paused { MINT_HOVER } else { SECONDARY_HOVER },
@@ -884,8 +888,11 @@ fn render_pill(ctx: &mut PillCtx) -> Option<Pixmap> {
             if paused { MINT_INK } else { TEXT_PRIMARY },
             paused || sharing_on,
         );
+        if !paused && sharing_on {
+            stroke_rrect(&mut pm, pad, by, bw, bh, 10.0 * s, 1.0, SECONDARY_BORDER);
+        }
 
-        let by2 = by1 + bh + 8.0 * s;
+        let bx2 = pad + bw + gap;
         let (h_od, p_od) = get_anim(ctx, HitId::PanelOpenDash);
         draw_button(
             &mut pm,
@@ -895,19 +902,20 @@ fn render_pill(ctx: &mut PillCtx) -> Option<Pixmap> {
             h_od,
             p_od,
             HitId::PanelOpenDash,
-            pad,
-            by2,
-            inner_w,
+            bx2,
+            by,
+            bw,
             bh,
-            9.0 * s,
+            10.0 * s,
             "Open dashboard",
             12.0 * s,
-            if paused { SECONDARY } else { MINT },
-            if paused { SECONDARY_HOVER } else { MINT_HOVER },
-            if paused { SECONDARY_PRESS } else { MINT_PRESS },
-            if paused { TEXT_PRIMARY } else { MINT_INK },
+            SECONDARY,
+            SECONDARY_HOVER,
+            SECONDARY_PRESS,
+            TEXT_PRIMARY,
             true,
         );
+        stroke_rrect(&mut pm, bx2, by, bw, bh, 10.0 * s, 1.0, SECONDARY_BORDER);
     }
 
     Some(pm)
@@ -998,6 +1006,7 @@ fn sync_pill(hwnd: HWND) {
                 } else if ctx.visible {
                     ctx.visible = false;
                     ctx.expanded = false;
+                    ctx.expand_up = false;
                     ctx.expand_anim = SpringVal::new(0.0, PANEL_CLOSE_OMEGA, PANEL_CLOSE_ZETA);
                     stop_timer(hwnd, ctx);
                     show_action = Some((false, 0, 0, 0, 0));
@@ -1027,6 +1036,10 @@ fn handle_click(hwnd: HWND, ctx: &mut PillCtx, id: HitId) {
         HitId::PillBody => {
             ctx.expanded = !ctx.expanded;
             if ctx.expanded {
+                let (_wl, wt, _wr, wb) = work_area();
+                let exp_h = ((PILL_BASE_H + PANEL_EXTRA_H) * ctx.scale).round() as i32;
+                // Open upward if below space is tight or pill sits in lower half
+                ctx.expand_up = ctx.pos_y + exp_h > wb - 6 || ctx.pos_y > (wt + wb) / 2;
                 ctx.expand_anim
                     .set_target(1.0, PANEL_OPEN_OMEGA, PANEL_OPEN_ZETA);
             } else {
@@ -1143,7 +1156,12 @@ unsafe extern "system" fn pill_wndproc(
                                     .round() as i32;
                                 let h = raw_h.min((wb - wt - 12).max(40));
                                 let nx = ctx.pos_x.clamp(wl + 4, (wr_s - w - 4).max(wl + 4));
-                                let ny = if ctx.pos_y + h > wb - 6 {
+                                let ny = if ctx.expand_up {
+                                    // Anchor bottom of pill at pos_y + bar_h
+                                    let bar_h_i = (PILL_BASE_H * s).round() as i32;
+                                    let anchor_bottom = ctx.pos_y + bar_h_i;
+                                    (anchor_bottom - h).clamp(wt + 4, (wb - 6 - h).max(wt + 4))
+                                } else if ctx.pos_y + h > wb - 6 {
                                     (wb - 6 - h).max(wt + 4)
                                 } else {
                                     ctx.pos_y.max(wt + 4)
@@ -1217,7 +1235,12 @@ unsafe extern "system" fn pill_wndproc(
                                 let ny = (ctx.drag_start_win.1 + dy)
                                     .clamp(wt, (wb - ctx.win_h).max(wt));
                                 ctx.pos_x = nx;
-                                ctx.pos_y = ny;
+                                if ctx.expand_up && ctx.expanded {
+                                    let panel_h_i = (ctx.win_h as f32 - PILL_BASE_H * ctx.scale).max(0.0).round() as i32;
+                                    ctx.pos_y = ny + panel_h_i;
+                                } else {
+                                    ctx.pos_y = ny;
+                                }
                                 move_to = Some((nx, ny));
                             }
                         } else {
@@ -1350,6 +1373,7 @@ pub fn create_pill_window(state: Arc<AppState>) -> HWND {
         has_pos: false,
         visible: false,
         expanded: false,
+        expand_up: false,
         expand_anim: SpringVal::new(0.0, PANEL_CLOSE_OMEGA, PANEL_CLOSE_ZETA),
         pause_mix: SpringVal::new(if paused { 1.0 } else { 0.0 }, STATE_FADE_OMEGA, STATE_FADE_ZETA),
         drag_active: false,

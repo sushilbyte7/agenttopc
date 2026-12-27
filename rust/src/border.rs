@@ -41,21 +41,22 @@ unsafe impl Sync for BorderCtx {}
 
 static BORDER_STATE: OnceLock<std::sync::Mutex<Option<BorderCtx>>> = OnceLock::new();
 
-fn hsv_to_rgb(h: f32, s: f32, v: f32) -> (f32, f32, f32) {
-    let h = h.rem_euclid(1.0) * 6.0;
-    let i = h.floor() as i32;
-    let f = h - i as f32;
-    let p = v * (1.0 - s);
-    let q = v * (1.0 - s * f);
-    let t = v * (1.0 - s * (1.0 - f));
-    match i % 6 {
-        0 => (v, t, p),
-        1 => (q, v, p),
-        2 => (p, v, t),
-        3 => (p, q, v),
-        4 => (t, p, v),
-        _ => (v, p, q),
-    }
+fn rainbow_color(u: f32) -> (f32, f32, f32) {
+    // Design stops: #ff5f6d, #ffc371, #7ee2b8, #4facfe, #b57bff, #ff5f6d
+    const STOPS: [(f32, f32, f32); 5] = [
+        (255.0 / 255.0, 95.0 / 255.0, 109.0 / 255.0),  // #ff5f6d
+        (255.0 / 255.0, 195.0 / 255.0, 113.0 / 255.0), // #ffc371
+        (126.0 / 255.0, 226.0 / 255.0, 184.0 / 255.0), // #7ee2b8
+        (79.0 / 255.0, 172.0 / 255.0, 254.0 / 255.0),  // #4facfe
+        (181.0 / 255.0, 123.0 / 255.0, 255.0 / 255.0), // #b57bff
+    ];
+    let t = u.rem_euclid(1.0) * STOPS.len() as f32;
+    let idx = (t.floor() as usize) % STOPS.len();
+    let next = (idx + 1) % STOPS.len();
+    let f = t - t.floor();
+    let (r0, g0, b0) = STOPS[idx];
+    let (r1, g1, b1) = STOPS[next];
+    (r0 + (r1 - r0) * f, g0 + (g1 - g0) * f, b0 + (b1 - b0) * f)
 }
 
 fn premult_bgra(r: f32, g: f32, b: f32, a: f32) -> u32 {
@@ -81,14 +82,15 @@ fn render_and_push(hwnd: HWND, ctx: &mut BorderCtx) {
     let buf = unsafe { std::slice::from_raw_parts_mut(ctx.bits, w * h) };
     // Clear previous pixels only along the 4 strips
     let mix = smoothstep(ctx.pause_mix);
-    let grey = 0.50f32; // calm neutral grey while paused
-    let alpha = 0.92 - 0.14 * mix; // slightly softer opacity while paused
+    // Paused calm grey from design: #777f83
+    let (gr, gg, gb) = (119.0 / 255.0, 127.0 / 255.0, 131.0 / 255.0);
+    let alpha = 0.94 - 0.10 * mix;
 
     let color_at = |u: f32, phase: f32| -> u32 {
-        let (rr, rg, rb) = hsv_to_rgb(phase + u, 0.85, 0.96);
-        let r = rr * (1.0 - mix) + grey * mix;
-        let g = rg * (1.0 - mix) + grey * mix;
-        let b = rb * (1.0 - mix) + grey * mix;
+        let (rr, rg, rb) = rainbow_color(phase + u);
+        let r = rr * (1.0 - mix) + gr * mix;
+        let g = rg * (1.0 - mix) + gg * mix;
+        let b = rb * (1.0 - mix) + gb * mix;
         premult_bgra(r, g, b, alpha)
     };
 

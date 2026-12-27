@@ -10,7 +10,7 @@ mod ui;
 mod updater;
 mod win32;
 
-use config::{APP_ID, APP_NAME, VERSION};
+use config::{APP_ID, APP_NAME};
 use state::AppState;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
@@ -79,7 +79,7 @@ fn main() {
     updater::cleanup_old_exe();
     let state = AppState::new();
     let _ = state.approved_folder();
-    state.log(format!("{} v{} (Rust) started.", APP_NAME, VERSION));
+    state.log(format!("{} started.", APP_NAME));
 
     // Cache local/Tailscale IPs immediately on startup (never spawn ipconfig in WM_PAINT)
     *state.cached_ips.lock().unwrap() = win32::local_ips();
