@@ -1,0 +1,53 @@
+name: Release
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check version matches tag
+        if: startsWith(github.ref, 'refs/tags/')
+        shell: pwsh
+        run: |
+          $tag = "${{ github.ref_name }}".TrimStart('v')
+          $ver = (Select-String -Path Cargo.toml -Pattern '^version\s*=\s*"([^"]+)"').Matches[0].Groups[1].Value
+          if ($tag -ne $ver) { throw "Tag $tag does not match Cargo.toml version $ver" }
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo test
+      - run: cargo build --release
+      - name: Build installer
+        shell: pwsh
+        run: |
+          choco install innosetup -y --no-progress
+          & "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" installer\MuseConnect.iss
+      - name: Stage assets
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force dist | Out-Null
+          Copy-Item target\release\MuseConnect.exe dist\
+          Copy-Item installer\MuseConnect-Setup.exe dist\
+          Get-ChildItem dist | Select-Object Name, Length
+      - uses: actions/upload-artifact@v4
+        with:
+          name: muse-connect
+          path: dist/*
+      - name: Publish release
+        if: startsWith(github.ref, 'refs/tags/')
+        uses: softprops/action-gh-release@v2
+        with:
+          name: Muse Connect ${{ github.ref_name }}
+          files: dist/*
+          body: |
+            Rust version replaces Python: about 2 MB instead of 30 MB, faster start, new compact design (General / Permissions / About).
+            - MuseConnect-Setup.exe (recommended, no admin) and MuseConnect.exe (portable)
+            - Masked pairing code, folder picker, self-update from About page
+            - Pause stops all agent actions, settings stay unchanged
+            - Emergency disconnect turns every permission off
+            - Security fixes: app launch allowlist, no saved activity log, single instance
+            - Not code-signed yet: Windows may warn, click More info, then Run anyway
+            Made with love by Sushil
