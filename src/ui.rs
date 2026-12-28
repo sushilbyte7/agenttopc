@@ -2,7 +2,7 @@ use crate::config::{
     default_approved_folder, ensure_windows_autostart, save_config, APP_NAME, VERSION,
 };
 use crate::server::{start_server, stop_server};
-use crate::state::{AppState, UpdateStatus, WM_APP_REFRESH};
+use crate::state::{AppState, UpdateStatus, WM_APP_LOG_FLUSH, WM_APP_REFRESH};
 use crate::updater;
 use crate::win32::{clipboard_set_text, pick_folder, screen_size, shell_open, wide};
 use fontdue::{Font, FontSettings};
@@ -52,6 +52,8 @@ const IDM_PAUSE: usize = 1002;
 const IDM_QUIT: usize = 1003;
 const ANIM_TIMER_ID: usize = 7;
 const ANIM_TICK_MS: u32 = 16;
+const LOG_FLUSH_TIMER_ID: usize = 8;
+const LOG_FLUSH_MS: u32 = 85;
 
 // Exact palette from attached HTML design boards (100% original Rust implementation)
 const BG_HEX_BGR: u32 = 0x0007_0605; // #050607 Win32 COLORREF (0x00BBGGRR)
@@ -535,6 +537,7 @@ struct UiCtx {
     power_modal_open: bool,
     toast: Option<(String, Instant)>,
     timer_active: bool,
+    log_timer_active: bool,
     last_anim_tick: Instant,
     icon_big: HICON,
     icon_small: HICON,
@@ -3377,6 +3380,36 @@ unsafe extern "system" fn wndproc(
                 if need_repaint {
                     InvalidateRect(hwnd, std::ptr::null(), 0);
                 }
+            } else if wparam == LOG_FLUSH_TIMER_ID {
+                let mut need_repaint = false;
+                if let Some(m) = UI_STATE.get() {
+                    if let Ok(mut g) = m.lock() {
+                        if let Some(ctx) = g.as_mut() {
+                            KillTimer(hwnd, LOG_FLUSH_TIMER_ID);
+                            ctx.log_timer_active = false;
+                            let dirty = ctx.state.log_dirty.swap(false, Ordering::AcqRel);
+                            if dirty && ctx.active_page == Page::General {
+                                need_repaint = true;
+                            }
+                        }
+                    }
+                }
+                if need_repaint {
+                    InvalidateRect(hwnd, std::ptr::null(), 0);
+                }
+            }
+            0
+        }
+        WM_APP_LOG_FLUSH => {
+            if let Some(m) = UI_STATE.get() {
+                if let Ok(mut g) = m.lock() {
+                    if let Some(ctx) = g.as_mut() {
+                        if !ctx.log_timer_active && ctx.active_page == Page::General {
+                            SetTimer(hwnd, LOG_FLUSH_TIMER_ID, LOG_FLUSH_MS, None);
+                            ctx.log_timer_active = true;
+                        }
+                    }
+                }
             }
             0
         }
@@ -3806,6 +3839,7 @@ pub fn create_dashboard_window(state: Arc<AppState>) -> HWND {
         power_modal_open: false,
         toast: None,
         timer_active: false,
+        log_timer_active: false,
         last_anim_tick: Instant::now(),
         icon_big,
         icon_small,

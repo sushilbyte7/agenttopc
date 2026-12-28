@@ -107,6 +107,9 @@ pub struct AppState {
     pub auth_limiter: Mutex<AuthRateLimiter>,
     pub logs: Mutex<VecDeque<String>>,
     pub log_version: AtomicU64,
+    pub log_dirty: AtomicBool,
+    pub log_last_notify_ms: AtomicU64,
+    pub start_instant: Instant,
     pub ui_hwnd: Mutex<isize>,
     pub border_hwnd: Mutex<isize>,
     pub pill_hwnd: Mutex<isize>,
@@ -119,6 +122,7 @@ pub struct AppState {
 pub const WM_APP_REFRESH: u32 = 0x8000 + 42;
 pub const WM_APP_BORDER_SYNC: u32 = 0x8000 + 43;
 pub const WM_APP_PILL_SYNC: u32 = 0x8000 + 44;
+pub const WM_APP_LOG_FLUSH: u32 = 0x8000 + 45;
 
 impl AppState {
     pub fn new() -> Arc<Self> {
@@ -141,6 +145,9 @@ impl AppState {
             auth_limiter: Mutex::new(AuthRateLimiter::new()),
             logs: Mutex::new(VecDeque::with_capacity(400)),
             log_version: AtomicU64::new(0),
+            log_dirty: AtomicBool::new(false),
+            log_last_notify_ms: AtomicU64::new(0),
+            start_instant: Instant::now(),
             ui_hwnd: Mutex::new(0),
             border_hwnd: Mutex::new(0),
             pill_hwnd: Mutex::new(0),
@@ -162,8 +169,19 @@ impl AppState {
             logs.push_back(line);
         }
         self.log_version.fetch_add(1, Ordering::Relaxed);
+        self.log_dirty.store(true, Ordering::Release);
         // Activity log is strictly in-memory for the current session only (never persisted to disk).
-        self.notify_ui(WM_APP_REFRESH);
+        // Coalesce/throttle log UI notifications to ~12 Hz (80ms) so rapid tool calls never stall on repaints.
+        let now_ms = self.start_instant.elapsed().as_millis() as u64;
+        let last_ms = self.log_last_notify_ms.load(Ordering::Relaxed);
+        if now_ms.saturating_sub(last_ms) >= 80
+            && self
+                .log_last_notify_ms
+                .compare_exchange(last_ms, now_ms, Ordering::AcqRel, Ordering::Relaxed)
+                .is_ok()
+        {
+            self.notify_ui(WM_APP_LOG_FLUSH);
+        }
     }
 
     /// Delete any legacy or leftover activity-log.txt in agent/config/exe folders.

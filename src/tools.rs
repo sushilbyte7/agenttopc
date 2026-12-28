@@ -386,39 +386,128 @@ fn format_capped_output(kept: &[u8], orig_bytes: usize, cap: usize) -> (String, 
     (text, truncated)
 }
 
-fn run_one_action(state: &AppState, step: &Value) -> Result<(), ToolError> {
+/// Checks optional `expectTitle` and `expectProcess` guards against current foreground window.
+/// Returns Err((message, expected_json, actual_json)) if mismatched.
+fn check_foreground_guard(args: &Value) -> Result<(), (String, Value, Value)> {
+    let exp_title = args
+        .get("expectTitle")
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty());
+    let exp_proc = args
+        .get("expectProcess")
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty());
+    if exp_title.is_none() && exp_proc.is_none() {
+        return Ok(());
+    }
+    let fg = win32::foreground_window();
+    let act_title = fg.get("title").and_then(|v| v.as_str()).unwrap_or("");
+    let act_proc = fg.get("process").and_then(|v| v.as_str()).unwrap_or("");
+    let mut mismatch = Vec::new();
+    if let Some(et) = exp_title {
+        if !act_title.to_lowercase().contains(&et.to_lowercase()) {
+            mismatch.push(format!("title expected '{}', got '{}'", et, act_title));
+        }
+    }
+    if let Some(ep) = exp_proc {
+        let want = ep.to_lowercase().trim_end_matches(".exe").to_string();
+        let got = act_proc.to_lowercase().trim_end_matches(".exe").to_string();
+        if got != want && !got.contains(&want) {
+            mismatch.push(format!("process expected '{}', got '{}'", ep, act_proc));
+        }
+    }
+    if mismatch.is_empty() {
+        Ok(())
+    } else {
+        let expected = json!({
+            "title": exp_title,
+            "process": exp_proc,
+        });
+        let msg = format!("foreground guard blocked action: {}", mismatch.join("; "));
+        Err((msg, expected, fg))
+    }
+}
+
+fn capture_frame_obj(state: &AppState, args: &Value) -> Result<Value, ToolError> {
+    let cur_w = state.frame_width.load(Ordering::Relaxed);
+    let cur_q = state.frame_quality.load(Ordering::Relaxed) as u64;
+    let mw = args
+        .get("frameMaxWidth")
+        .or_else(|| args.get("maxWidth"))
+        .and_then(|v| v.as_u64())
+        .unwrap_or(cur_w as u64) as u32;
+    let q = args
+        .get("frameQuality")
+        .or_else(|| args.get("quality"))
+        .and_then(|v| v.as_u64())
+        .unwrap_or(cur_q) as u8;
+    let t0 = Instant::now();
     ensure_allowed(state, "screen_control")?;
+    let (data, fmt, w, h) = win32::capture_screen(mw, q, None).map_err(ToolError::Internal)?;
+    Ok(json!({
+        "format": fmt,
+        "width": w,
+        "height": h,
+        "ageMs": 0,
+        "captureMs": t0.elapsed().as_millis() as u64,
+        "fps": state.stream_fps.load(Ordering::Relaxed),
+        "base64": B64.encode(data)
+    }))
+}
+
+fn maybe_attach_frame(state: &AppState, args: &Value, res: &mut Value) -> Result<(), ToolError> {
+    if get_bool(args, "returnFrame", false) {
+        let frame = capture_frame_obj(state, args)?;
+        if let Some(obj) = res.as_object_mut() {
+            obj.insert("frame".to_string(), frame);
+        }
+    }
+    Ok(())
+}
+
+fn run_one_action(state: &AppState, step: &Value) -> Result<(), (ToolError, Option<Value>, Option<Value>)> {
+    ensure_allowed(state, "screen_control").map_err(|e| (e, None, None))?;
+    if let Err((msg, exp, act)) = check_foreground_guard(step) {
+        return Err((ToolError::Permission(msg), Some(exp), Some(act)));
+    }
     let t = get_str(step, "type").to_lowercase();
     match t.as_str() {
         "click" | "tap" => {
-            let x = clamp01(get_f64(step, "x", None)?);
-            let y = clamp01(get_f64(step, "y", None)?);
+            let x = clamp01(get_f64(step, "x", None).map_err(|e| (e, None, None))?);
+            let y = clamp01(get_f64(step, "y", None).map_err(|e| (e, None, None))?);
             let btn = step.get("button").and_then(|v| v.as_str()).unwrap_or("left");
             let double = get_bool(step, "double", false);
-            let settle = get_u64(step, "settleMs", 60);
-            ensure_allowed(state, "screen_control")?;
-            win32::mouse_click_norm(x, y, btn, 0, double, settle);
+            let settle = get_u64(step, "settleMs", 15);
+            let hold = get_u64(step, "holdMs", 10);
+            ensure_allowed(state, "screen_control").map_err(|e| (e, None, None))?;
+            win32::mouse_click_norm(x, y, btn, hold, double, settle);
         }
         "move" | "cursor_move" => {
-            let x = clamp01(get_f64(step, "x", None)?);
-            let y = clamp01(get_f64(step, "y", None)?);
-            ensure_allowed(state, "screen_control")?;
+            let x = clamp01(get_f64(step, "x", None).map_err(|e| (e, None, None))?);
+            let y = clamp01(get_f64(step, "y", None).map_err(|e| (e, None, None))?);
+            ensure_allowed(state, "screen_control").map_err(|e| (e, None, None))?;
             win32::mouse_move_norm(x, y);
         }
         "key" => {
             let key = get_str(step, "key");
-            ensure_allowed(state, "screen_control")?;
-            win32::press_key(key).map_err(ToolError::BadRequest)?;
+            ensure_allowed(state, "screen_control").map_err(|e| (e, None, None))?;
+            win32::press_key(key).map_err(|e| (ToolError::BadRequest(e), None, None))?;
         }
         "type" => {
             let txt: String = get_str(step, "text").chars().take(5000).collect();
-            ensure_allowed(state, "screen_control")?;
-            win32::type_text(&txt);
+            ensure_allowed(state, "screen_control").map_err(|e| (e, None, None))?;
+            if txt.chars().count() > 20 {
+                let _ = win32::paste_text(&txt, true);
+            } else {
+                let _ = win32::type_text(&txt);
+            }
         }
         "paste" | "type_fast" | "paste_text" => {
             let txt: String = get_str(step, "text").chars().take(10000).collect();
             let restore = get_bool(step, "restoreClipboard", true);
-            ensure_allowed(state, "screen_control")?;
+            ensure_allowed(state, "screen_control").map_err(|e| (e, None, None))?;
             win32::paste_text(&txt, restore);
         }
         "wait" => {
@@ -426,29 +515,35 @@ fn run_one_action(state: &AppState, step: &Value) -> Result<(), ToolError> {
             thread::sleep(Duration::from_millis(ms));
         }
         "swipe" | "drag" => {
-            let x1 = clamp01(get_f64(step, "x1", None)?);
-            let y1 = clamp01(get_f64(step, "y1", None)?);
-            let x2 = clamp01(get_f64(step, "x2", None)?);
-            let y2 = clamp01(get_f64(step, "y2", None)?);
+            let x1 = clamp01(get_f64(step, "x1", None).map_err(|e| (e, None, None))?);
+            let y1 = clamp01(get_f64(step, "y1", None).map_err(|e| (e, None, None))?);
+            let x2 = clamp01(get_f64(step, "x2", None).map_err(|e| (e, None, None))?);
+            let y2 = clamp01(get_f64(step, "y2", None).map_err(|e| (e, None, None))?);
             let dur = get_u64(step, "durationMs", 300);
-            ensure_allowed(state, "screen_control")?;
+            ensure_allowed(state, "screen_control").map_err(|e| (e, None, None))?;
             win32::mouse_drag_norm(x1, y1, x2, y2, dur);
         }
         "scroll" => {
-            let x = clamp01(get_f64(step, "x", Some(0.5))?);
-            let y = clamp01(get_f64(step, "y", Some(0.5))?);
+            let x = clamp01(get_f64(step, "x", Some(0.5)).map_err(|e| (e, None, None))?);
+            let y = clamp01(get_f64(step, "y", Some(0.5)).map_err(|e| (e, None, None))?);
             let dy = get_i64(step, "dy", 600) as i32;
-            ensure_allowed(state, "screen_control")?;
+            ensure_allowed(state, "screen_control").map_err(|e| (e, None, None))?;
             win32::mouse_scroll_norm(x, y, dy);
         }
         "long_press" => {
-            let x = clamp01(get_f64(step, "x", None)?);
-            let y = clamp01(get_f64(step, "y", None)?);
+            let x = clamp01(get_f64(step, "x", None).map_err(|e| (e, None, None))?);
+            let y = clamp01(get_f64(step, "y", None).map_err(|e| (e, None, None))?);
             let dur = get_u64(step, "durationMs", 600);
-            ensure_allowed(state, "screen_control")?;
-            win32::mouse_click_norm(x, y, "left", dur, false, 60);
+            ensure_allowed(state, "screen_control").map_err(|e| (e, None, None))?;
+            win32::mouse_click_norm(x, y, "left", dur, false, 15);
         }
-        other => return Err(ToolError::BadRequest(format!("unknown action type: {}", other))),
+        other => {
+            return Err((
+                ToolError::BadRequest(format!("unknown action type: {}", other)),
+                None,
+                None,
+            ))
+        }
     }
     Ok(())
 }
@@ -776,15 +871,17 @@ fn call_tool_impl(state: &Arc<AppState>, name: &str, args: &Value) -> Result<Val
             let p = chosen.ok_or_else(|| {
                 ToolError::BadRequest("app not found in allowlist; call apps.list first".to_string())
             })?;
-            // Extra extension defense-in-depth: only .lnk or .url shortcuts
+            // Allowlist defense-in-depth: only .lnk/.url shortcuts OR exact allowlisted shell:AppsFolder\<AppID>
+            let is_uwp = p.starts_with("shell:AppsFolder\\");
             let ext_ok = Path::new(&p)
                 .extension()
                 .and_then(|e| e.to_str())
                 .map(|e| e.eq_ignore_ascii_case("lnk") || e.eq_ignore_ascii_case("url"))
                 .unwrap_or(false);
-            if !ext_ok || has_shell_metachar(&p) {
+            if (!is_uwp && !ext_ok) || has_shell_metachar(&p) {
                 return Err(ToolError::Permission(
-                    "apps.open blocked: target is not an allowed Start Menu shortcut".to_string(),
+                    "apps.open blocked: target is not an allowed Start Menu or Store app"
+                        .to_string(),
                 ));
             }
             // Fail-closed permission + pause re-check right before launching.
@@ -933,9 +1030,13 @@ fn call_tool_impl(state: &Arc<AppState>, name: &str, args: &Value) -> Result<Val
             let x = clamp01(get_f64(args, "x", None)?);
             let y = clamp01(get_f64(args, "y", None)?);
             let btn = args.get("button").and_then(|v| v.as_str()).unwrap_or("left");
+            let settle = get_u64(args, "settleMs", 15);
+            let hold = get_u64(args, "holdMs", 10);
             ensure_allowed(state, "screen_control")?;
-            let pos = win32::mouse_click_norm(x, y, btn, 0, false, 60);
-            Ok(json!({ "tapped": { "x": x, "y": y }, "cursor": pos }))
+            let pos = win32::mouse_click_norm(x, y, btn, hold, false, settle);
+            let mut res = json!({ "tapped": { "x": x, "y": y }, "cursor": pos });
+            maybe_attach_frame(state, args, &mut res)?;
+            Ok(res)
         }
 
         "screen.click" => {
@@ -943,14 +1044,17 @@ fn call_tool_impl(state: &Arc<AppState>, name: &str, args: &Value) -> Result<Val
             let y = clamp01(get_f64(args, "y", None)?);
             let btn = args.get("button").and_then(|v| v.as_str()).unwrap_or("left");
             let double = get_bool(args, "double", false);
-            let settle = get_u64(args, "settleMs", 60);
+            let settle = get_u64(args, "settleMs", 15);
+            let hold = get_u64(args, "holdMs", 10);
             ensure_allowed(state, "screen_control")?;
-            let pos = win32::mouse_click_norm(x, y, btn, 0, double, settle);
+            let pos = win32::mouse_click_norm(x, y, btn, hold, double, settle);
             let (px, py) = win32::norm_to_pixel(x, y);
-            Ok(json!({
+            let mut res = json!({
                 "clicked": { "x": x, "y": y, "pixelX": px, "pixelY": py },
                 "cursor": pos
-            }))
+            });
+            maybe_attach_frame(state, args, &mut res)?;
+            Ok(res)
         }
 
         "screen.click_verify" => {
@@ -993,10 +1097,18 @@ fn call_tool_impl(state: &Arc<AppState>, name: &str, args: &Value) -> Result<Val
                     "text too long (max 10000 chars)".to_string(),
                 ));
             }
+            if let Err((msg, expected, actual)) = check_foreground_guard(args) {
+                return Err(ToolError::Permission(format!(
+                    "{} (expected={}, actual={})",
+                    msg, expected, actual
+                )));
+            }
             let restore = get_bool(args, "restoreClipboard", true);
             ensure_allowed(state, "screen_control")?;
             let method = win32::paste_text(text, restore);
-            Ok(json!({ "pastedChars": text.chars().count(), "method": method }))
+            let mut res = json!({ "pastedChars": text.chars().count(), "method": method });
+            maybe_attach_frame(state, args, &mut res)?;
+            Ok(res)
         }
 
         "screen.scroll" => {
@@ -1024,6 +1136,7 @@ fn call_tool_impl(state: &Arc<AppState>, name: &str, args: &Value) -> Result<Val
             let stop_on_err = get_bool(args, "stopOnError", true);
             let mut results = Vec::new();
             let mut completed = 0usize;
+            let mut failed_guard = false;
             let t_start = Instant::now();
             for (i, step) in steps.iter().enumerate() {
                 let t0 = Instant::now();
@@ -1039,31 +1152,41 @@ fn call_tool_impl(state: &Arc<AppState>, name: &str, args: &Value) -> Result<Val
                             "foreground": win32::foreground_window()
                         }));
                     }
-                    Err(e) => {
+                    Err((e, exp_opt, act_opt)) => {
                         let emsg = match e {
                             ToolError::BadRequest(m)
                             | ToolError::Permission(m)
                             | ToolError::Internal(m) => m,
                         };
-                        results.push(json!({
+                        let mut entry = json!({
                             "i": i,
                             "type": stype,
                             "ok": false,
                             "ms": t0.elapsed().as_millis() as u64,
                             "error": emsg,
                             "foreground": win32::foreground_window()
-                        }));
-                        if stop_on_err {
+                        });
+                        if let Some(exp) = exp_opt {
+                            entry["expected"] = exp;
+                            failed_guard = true;
+                        }
+                        if let Some(act) = act_opt {
+                            entry["actual"] = act;
+                        }
+                        results.push(entry);
+                        if stop_on_err || failed_guard {
                             break;
                         }
                     }
                 }
             }
-            Ok(json!({
+            let mut res = json!({
                 "steps": results,
                 "completed": completed,
                 "totalMs": t_start.elapsed().as_millis() as u64
-            }))
+            });
+            maybe_attach_frame(state, args, &mut res)?;
+            Ok(res)
         }
 
         "screen.long_press" => {
@@ -1093,16 +1216,41 @@ fn call_tool_impl(state: &Arc<AppState>, name: &str, args: &Value) -> Result<Val
                     "text too long (max 5000 chars)".to_string(),
                 ));
             }
+            if let Err((msg, expected, actual)) = check_foreground_guard(args) {
+                return Err(ToolError::Permission(format!(
+                    "{} (expected={}, actual={})",
+                    msg, expected, actual
+                )));
+            }
             ensure_allowed(state, "screen_control")?;
-            win32::type_text(text);
-            Ok(json!({ "typedChars": text.chars().count() }))
+            let char_count = text.chars().count();
+            let mut res = if char_count > 20 {
+                let method = win32::paste_text(text, true);
+                json!({
+                    "typedChars": char_count,
+                    "method": method,
+                    "clipboardRestored": true
+                })
+            } else {
+                let (typed, sent, expected_ev) = win32::type_text(text);
+                json!({
+                    "typedChars": typed,
+                    "method": "typed",
+                    "sentEvents": sent,
+                    "expectedEvents": expected_ev
+                })
+            };
+            maybe_attach_frame(state, args, &mut res)?;
+            Ok(res)
         }
 
         "screen.key" => {
             let spec = get_str(args, "key");
             ensure_allowed(state, "screen_control")?;
             win32::press_key(spec).map_err(ToolError::BadRequest)?;
-            Ok(json!({ "pressed": spec }))
+            let mut res = json!({ "pressed": spec });
+            maybe_attach_frame(state, args, &mut res)?;
+            Ok(res)
         }
 
         "screen.back" => {

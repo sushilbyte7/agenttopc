@@ -7,8 +7,9 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+use std::sync::{Mutex, OnceLock};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use windows_sys::Win32::Foundation::{POINT, SIZE};
 use windows_sys::Win32::Graphics::Gdi::{
     CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject, GetDC, GetDIBits,
@@ -78,10 +79,21 @@ pub fn cursor_pos() -> Option<Value> {
 }
 
 pub fn foreground_window() -> Value {
+    extern "system" {
+        fn OpenProcess(access: u32, inherit: i32, pid: u32) -> *mut core::ffi::c_void;
+        fn QueryFullProcessImageNameW(
+            proc_handle: *mut core::ffi::c_void,
+            flags: u32,
+            name: *mut u16,
+            size: *mut u32,
+        ) -> i32;
+        fn CloseHandle(handle: *mut core::ffi::c_void) -> i32;
+    }
+    const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
     unsafe {
         let hwnd = GetForegroundWindow();
         if hwnd.is_null() {
-            return json!({ "title": "", "pid": 0 });
+            return json!({ "title": "", "pid": 0, "process": "" });
         }
         let mut buf = [0u16; 512];
         let len = GetWindowTextW(hwnd, buf.as_mut_ptr(), buf.len() as i32);
@@ -92,7 +104,23 @@ pub fn foreground_window() -> Value {
         };
         let mut pid = 0u32;
         GetWindowThreadProcessId(hwnd, &mut pid);
-        json!({ "title": title, "pid": pid })
+        let mut process = String::new();
+        if pid != 0 {
+            let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+            if !h.is_null() {
+                let mut pbuf = [0u16; 512];
+                let mut plen = pbuf.len() as u32;
+                if QueryFullProcessImageNameW(h, 0, pbuf.as_mut_ptr(), &mut plen) != 0 && plen > 0 {
+                    let full = String::from_utf16_lossy(&pbuf[..plen as usize]);
+                    process = Path::new(&full)
+                        .file_name()
+                        .map(|s| s.to_string_lossy().to_string())
+                        .unwrap_or(full);
+                }
+                CloseHandle(h);
+            }
+        }
+        json!({ "title": title, "pid": pid, "process": process })
     }
 }
 
@@ -138,13 +166,13 @@ pub fn mouse_click_norm(
         unsafe {
             mouse_event(down, 0, 0, 0, 0);
         }
-        let d = if hold_ms > 0 { hold_ms } else { 30 };
+        let d = if hold_ms > 0 { hold_ms } else { 10 };
         thread::sleep(Duration::from_millis(d));
         unsafe {
             mouse_event(up, 0, 0, 0, 0);
         }
         if double && i == 0 {
-            thread::sleep(Duration::from_millis(90));
+            thread::sleep(Duration::from_millis(60));
         }
     }
     pos
@@ -181,8 +209,8 @@ pub fn mouse_drag_norm(x1: f64, y1: f64, x2: f64, y2: f64, duration_ms: u64) {
     }
 }
 
-fn send_key(vk: u16, scan: u16, flags: u32) {
-    let inp = INPUT {
+fn key_input(vk: u16, scan: u16, flags: u32) -> INPUT {
+    INPUT {
         r#type: INPUT_KEYBOARD,
         Anonymous: INPUT_0 {
             ki: KEYBDINPUT {
@@ -193,10 +221,31 @@ fn send_key(vk: u16, scan: u16, flags: u32) {
                 dwExtraInfo: 0,
             },
         },
-    };
-    unsafe {
-        SendInput(1, &inp, std::mem::size_of::<INPUT>() as i32);
     }
+}
+
+fn send_inputs_checked(inputs: &[INPUT]) -> usize {
+    let mut offset = 0usize;
+    let mut retries = 0u32;
+    let sz = std::mem::size_of::<INPUT>() as i32;
+    while offset < inputs.len() {
+        let remain = &inputs[offset..];
+        let sent = unsafe { SendInput(remain.len() as u32, remain.as_ptr(), sz) } as usize;
+        if sent == 0 {
+            retries += 1;
+            if retries > 3 {
+                break;
+            }
+            thread::sleep(Duration::from_millis(2));
+            continue;
+        }
+        offset += sent;
+        retries = 0;
+        if offset < inputs.len() {
+            thread::sleep(Duration::from_millis(1));
+        }
+    }
+    offset
 }
 
 fn vk_from_name(name: &str) -> Option<u16> {
@@ -245,27 +294,42 @@ fn vk_from_name(name: &str) -> Option<u16> {
     }
 }
 
-pub fn type_text(text: &str) {
-    for ch in text.chars() {
+/// Types text using batched SendInput pairs (normalized CRLF/CR -> LF), returning
+/// (char_count, sent_events, expected_events).
+pub fn type_text(text: &str) -> (usize, usize, usize) {
+    let norm = text.replace("\r\n", "\n").replace('\r', "\n");
+    let char_count = norm.chars().count();
+    let mut events: Vec<INPUT> = Vec::with_capacity(norm.len() * 2);
+    for ch in norm.chars() {
         match ch {
             '\n' => {
-                send_key(0x0D, 0, 0);
-                send_key(0x0D, 0, KEYEVENTF_KEYUP);
+                events.push(key_input(0x0D, 0, 0));
+                events.push(key_input(0x0D, 0, KEYEVENTF_KEYUP));
             }
             '\t' => {
-                send_key(0x09, 0, 0);
-                send_key(0x09, 0, KEYEVENTF_KEYUP);
+                events.push(key_input(0x09, 0, 0));
+                events.push(key_input(0x09, 0, KEYEVENTF_KEYUP));
             }
             c => {
                 let mut buf = [0u16; 2];
                 for u in c.encode_utf16(&mut buf) {
-                    send_key(0, *u, KEYEVENTF_UNICODE);
-                    send_key(0, *u, KEYEVENTF_UNICODE | KEYEVENTF_KEYUP);
+                    events.push(key_input(0, *u, KEYEVENTF_UNICODE));
+                    events.push(key_input(0, *u, KEYEVENTF_UNICODE | KEYEVENTF_KEYUP));
                 }
             }
         }
-        thread::sleep(Duration::from_millis(8));
     }
+    let expected = events.len();
+    let mut sent_total = 0usize;
+    let chunk_size = 8; // 4 UTF-16 code units per SendInput call (prevents WinUI/RichEdit drops)
+    let chunks: Vec<&[INPUT]> = events.chunks(chunk_size).collect();
+    for (idx, chunk) in chunks.iter().enumerate() {
+        sent_total += send_inputs_checked(chunk);
+        if idx + 1 < chunks.len() {
+            thread::sleep(Duration::from_millis(2));
+        }
+    }
+    (char_count, sent_total, expected)
 }
 
 pub fn press_key(spec: &str) -> Result<(), String> {
@@ -282,13 +346,16 @@ pub fn press_key(spec: &str) -> Result<(), String> {
         let vk = vk_from_name(p).ok_or_else(|| format!("unknown key: {}", p))?;
         vks.push(vk);
     }
+    let mut inputs = Vec::with_capacity(vks.len() * 2);
     for &vk in &vks {
-        send_key(vk, 0, 0);
-        thread::sleep(Duration::from_millis(20));
+        inputs.push(key_input(vk, 0, 0));
     }
     for &vk in vks.iter().rev() {
-        send_key(vk, 0, KEYEVENTF_KEYUP);
-        thread::sleep(Duration::from_millis(20));
+        inputs.push(key_input(vk, 0, KEYEVENTF_KEYUP));
+    }
+    let sent = send_inputs_checked(&inputs);
+    if sent < inputs.len() {
+        return Err(format!("SendInput dropped events ({}/{})", sent, inputs.len()));
     }
     Ok(())
 }
@@ -356,12 +423,12 @@ pub fn clipboard_set_text(text: &str) -> bool {
 pub fn paste_text(text: &str, restore: bool) -> &'static str {
     let old = if restore { clipboard_get_text() } else { None };
     if !clipboard_set_text(text) {
-        type_text(text);
+        let _ = type_text(text);
         return "typed-fallback";
     }
-    thread::sleep(Duration::from_millis(30));
+    thread::sleep(Duration::from_millis(10));
     let _ = press_key("ctrl+v");
-    thread::sleep(Duration::from_millis(80));
+    thread::sleep(Duration::from_millis(30));
     if let Some(prev) = old {
         clipboard_set_text(&prev);
     }
@@ -376,11 +443,10 @@ pub struct Region {
     pub h: f64,
 }
 
-pub fn capture_screen(
+pub fn capture_screen_bgra(
     max_width: u32,
-    quality: u8,
     region: Option<Region>,
-) -> Result<(Vec<u8>, &'static str, u32, u32), String> {
+) -> Result<(Vec<u8>, u32, u32), String> {
     let (w, h) = screen_size();
     let (sx, sy, sw, sh, tw, th) = if let Some(reg) = region {
         let sx = ((reg.x * w as f64) as i32).clamp(0, w - 1);
@@ -405,6 +471,7 @@ pub fn capture_screen(
         let memdc = CreateCompatibleDC(hdc);
         let bmp = CreateCompatibleBitmap(hdc, tw, th);
         let old = SelectObject(memdc, bmp);
+        // Keep HALFTONE so small UI text remains crisp & readable (COLORONCOLOR dropped thin stems).
         SetStretchBltMode(memdc, HALFTONE as i32);
         StretchBlt(memdc, 0, 0, tw, th, hdc, sx, sy, sw, sh, SRCCOPY);
 
@@ -438,23 +505,47 @@ pub fn capture_screen(
         DeleteDC(memdc);
         ReleaseDC(std::ptr::null_mut(), hdc);
     }
+    Ok((bgra, tw as u32, th as u32))
+}
 
-    // BGRA -> RGB
-    let pixels = (tw * th) as usize;
-    let mut rgb = vec![0u8; pixels * 3];
-    for i in 0..pixels {
-        rgb[i * 3] = bgra[i * 4 + 2];
-        rgb[i * 3 + 1] = bgra[i * 4 + 1];
-        rgb[i * 3 + 2] = bgra[i * 4];
+/// Fast 64-bit FNV-1a hash over BGRA buffer to detect unchanged frames before JPEG encoding.
+pub fn frame_hash(bgra: &[u8]) -> u64 {
+    let mut h: u64 = 0xcbf29ce484222325;
+    for chunk in bgra.chunks_exact(8) {
+        let v = u64::from_ne_bytes([
+            chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5], chunk[6], chunk[7],
+        ]);
+        h ^= v;
+        h = h.wrapping_mul(0x100000001b3);
     }
+    h
+}
 
+pub fn encode_bgra_jpeg(bgra: &[u8], w: u32, h: u32, quality: u8) -> Result<Vec<u8>, String> {
+    let pixels = (w as usize) * (h as usize);
+    let mut rgb = vec![0u8; pixels * 3];
+    for (dst, src) in rgb.chunks_exact_mut(3).zip(bgra.chunks_exact(4)) {
+        dst[0] = src[2];
+        dst[1] = src[1];
+        dst[2] = src[0];
+    }
     let mut out = Vec::with_capacity(pixels / 3);
     let q = quality.clamp(20, 92);
     let encoder = jpeg_encoder::Encoder::new(&mut out, q);
     encoder
-        .encode(&rgb, tw as u16, th as u16, jpeg_encoder::ColorType::Rgb)
+        .encode(&rgb, w as u16, h as u16, jpeg_encoder::ColorType::Rgb)
         .map_err(|e| format!("jpeg encode failed: {}", e))?;
-    Ok((out, "jpeg", tw as u32, th as u32))
+    Ok(out)
+}
+
+pub fn capture_screen(
+    max_width: u32,
+    quality: u8,
+    region: Option<Region>,
+) -> Result<(Vec<u8>, &'static str, u32, u32), String> {
+    let (bgra, tw, th) = capture_screen_bgra(max_width, region)?;
+    let out = encode_bgra_jpeg(&bgra, tw, th, quality)?;
+    Ok((out, "jpeg", tw, th))
 }
 
 pub fn device_info(version: &str) -> Value {
@@ -489,18 +580,105 @@ pub fn device_info(version: &str) -> Value {
 }
 
 fn os_version_string() -> String {
-    let out = Command::new("cmd")
-        .args(["/c", "ver"])
+    static OS_VER: OnceLock<String> = OnceLock::new();
+    OS_VER
+        .get_or_init(|| {
+            #[repr(C)]
+            struct OsVersionInfoW {
+                dw_os_version_info_size: u32,
+                dw_major_version: u32,
+                dw_minor_version: u32,
+                dw_build_number: u32,
+                dw_platform_id: u32,
+                sz_csd_version: [u16; 128],
+            }
+            extern "system" {
+                fn GetModuleHandleW(name: *const u16) -> *mut core::ffi::c_void;
+                fn GetProcAddress(
+                    module: *mut core::ffi::c_void,
+                    name: *const u8,
+                ) -> *mut core::ffi::c_void;
+            }
+            unsafe {
+                let ntdll = wide("ntdll.dll");
+                let h = GetModuleHandleW(ntdll.as_ptr());
+                if !h.is_null() {
+                    let sym = b"RtlGetVersion\0";
+                    let fp = GetProcAddress(h, sym.as_ptr());
+                    if !fp.is_null() {
+                        let rtl_get_ver: unsafe extern "system" fn(*mut OsVersionInfoW) -> i32 =
+                            std::mem::transmute(fp);
+                        let mut info = OsVersionInfoW {
+                            dw_os_version_info_size: std::mem::size_of::<OsVersionInfoW>() as u32,
+                            dw_major_version: 0,
+                            dw_minor_version: 0,
+                            dw_build_number: 0,
+                            dw_platform_id: 0,
+                            sz_csd_version: [0; 128],
+                        };
+                        if rtl_get_ver(&mut info) == 0 {
+                            return format!(
+                                "Windows {}.{}.{}",
+                                info.dw_major_version, info.dw_minor_version, info.dw_build_number
+                            );
+                        }
+                    }
+                }
+            }
+            "Windows".to_string()
+        })
+        .clone()
+}
+
+fn is_safe_app_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 240
+        && id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '!' | '\\' | ' '))
+}
+
+fn scan_uwp_apps_cached() -> Vec<(String, String)> {
+    static CACHE: OnceLock<Mutex<Option<(Instant, Vec<(String, String)>)>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(None));
+    if let Ok(guard) = cache.lock() {
+        if let Some((at, ref list)) = *guard {
+            if at.elapsed() < Duration::from_secs(60) {
+                return list.clone();
+            }
+        }
+    }
+    let mut found = Vec::new();
+    if let Ok(out) = Command::new("powershell")
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            "Get-StartApps | ConvertTo-Json -Compress",
+        ])
         .creation_flags(CREATE_NO_WINDOW)
         .output()
-        .ok()
-        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-        .unwrap_or_default();
-    if out.is_empty() {
-        "Windows".to_string()
-    } else {
-        out
+    {
+        if let Ok(val) = serde_json::from_slice::<Value>(&out.stdout) {
+            let items: Vec<&Value> = match &val {
+                Value::Array(arr) => arr.iter().collect(),
+                Value::Object(_) => vec![&val],
+                _ => Vec::new(),
+            };
+            for item in items {
+                let name = item.get("Name").and_then(|v| v.as_str()).unwrap_or("").trim();
+                let app_id = item.get("AppID").and_then(|v| v.as_str()).unwrap_or("").trim();
+                // Keep Store/UWP apps (contain '!' like Microsoft.WindowsNotepad_8wekyb3d8bbwe!App)
+                if !name.is_empty() && app_id.contains('!') && is_safe_app_id(app_id) {
+                    found.push((name.to_string(), format!("shell:AppsFolder\\{}", app_id)));
+                }
+            }
+        }
     }
+    if let Ok(mut guard) = cache.lock() {
+        *guard = Some((Instant::now(), found.clone()));
+    }
+    found
 }
 
 pub fn scan_apps() -> Vec<Value> {
@@ -521,13 +699,22 @@ pub fn scan_apps() -> Vec<Value> {
     for root in roots {
         walk_shortcuts(&root, &mut seen, &mut apps);
     }
-    apps.sort_by(|a, b| {
-        let an = a.0.to_lowercase();
-        let bn = b.0.to_lowercase();
-        an.cmp(&bn)
-    });
+    for (name, shell_path) in scan_uwp_apps_cached() {
+        let key = name.to_lowercase();
+        if seen.insert(key) {
+            apps.push((name, shell_path));
+        }
+    }
+    apps.sort_by(|a, b| a.0.to_lowercase().cmp(&b.0.to_lowercase()));
     apps.into_iter()
-        .map(|(name, path)| json!({ "name": name, "path": path }))
+        .map(|(name, path)| {
+            let is_uwp = path.starts_with("shell:AppsFolder\\");
+            if is_uwp {
+                json!({ "name": name, "path": path, "type": "uwp" })
+            } else {
+                json!({ "name": name, "path": path, "type": "shortcut" })
+            }
+        })
         .collect()
 }
 

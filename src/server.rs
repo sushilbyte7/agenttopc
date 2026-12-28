@@ -348,6 +348,7 @@ pub fn start_capture_thread(state: Arc<AppState>) {
         let mut frames = 0u32;
         let mut window_start = Instant::now();
         let mut was_active = false;
+        let mut last_key: Option<(u64, u32, u8)> = None;
         while !state.quitting.load(Ordering::SeqCst) {
             let sharing = state.perm("screen_sharing");
             let paused = state.sharing_paused.load(Ordering::SeqCst);
@@ -355,6 +356,7 @@ pub fn start_capture_thread(state: Arc<AppState>) {
                 if was_active {
                     state.clear_frame();
                     was_active = false;
+                    last_key = None;
                 }
                 frames = 0;
                 window_start = Instant::now();
@@ -363,6 +365,7 @@ pub fn start_capture_thread(state: Arc<AppState>) {
             }
             if !was_active {
                 was_active = true;
+                last_key = None;
                 let mw = state.frame_width.load(Ordering::Relaxed);
                 let q = state.frame_quality.load(Ordering::Relaxed);
                 let fps = state.frame_fps_target.load(Ordering::Relaxed);
@@ -375,35 +378,64 @@ pub fn start_capture_thread(state: Arc<AppState>) {
             let mw = state.frame_width.load(Ordering::Relaxed);
             let q = state.frame_quality.load(Ordering::Relaxed) as u8;
             let target_fps = state.frame_fps_target.load(Ordering::Relaxed).max(1);
-            match win32::capture_screen(mw, q, None) {
-                Ok((data, format, width, height)) => {
+            match win32::capture_screen_bgra(mw, None) {
+                Ok((bgra, width, height)) => {
                     // Re-check paused right after capture so paused never publishes a frame
                     if state.sharing_paused.load(Ordering::SeqCst)
                         || !state.perm("screen_sharing")
                     {
                         state.clear_frame();
+                        last_key = None;
                         continue;
                     }
-                    let mut slot = state.latest_frame.lock().unwrap();
-                    let seq = slot.next_seq;
-                    slot.next_seq += 1;
-                    slot.frame = Some(CapturedFrame {
-                        data: Arc::new(data),
-                        format,
-                        width,
-                        height,
-                        captured_at: Instant::now(),
-                        seq,
-                    });
-                    state.frame_cond.notify_all();
-                    frames += 1;
-                    let el = window_start.elapsed().as_secs_f64();
-                    if el >= 2.0 {
-                        state
-                            .stream_fps
-                            .store((frames as f64 / el).round() as u32, Ordering::Relaxed);
-                        frames = 0;
-                        window_start = Instant::now();
+                    let hash = win32::frame_hash(&bgra);
+                    let cur_key = (hash, mw, q);
+                    let has_frame = state.latest_frame.lock().unwrap().frame.is_some();
+                    if last_key == Some(cur_key) && has_frame {
+                        // Screen unchanged — skip BGRA->RGB + JPEG encode to save idle CPU!
+                        let target = Duration::from_millis((1000 / target_fps) as u64);
+                        let elapsed = t0.elapsed();
+                        if elapsed < target {
+                            thread::sleep(target - elapsed);
+                        }
+                        continue;
+                    }
+                    match win32::encode_bgra_jpeg(&bgra, width, height, q) {
+                        Ok(data) => {
+                            if state.sharing_paused.load(Ordering::SeqCst)
+                                || !state.perm("screen_sharing")
+                            {
+                                state.clear_frame();
+                                last_key = None;
+                                continue;
+                            }
+                            last_key = Some(cur_key);
+                            let mut slot = state.latest_frame.lock().unwrap();
+                            let seq = slot.next_seq;
+                            slot.next_seq += 1;
+                            slot.frame = Some(CapturedFrame {
+                                data: Arc::new(data),
+                                format: "jpeg",
+                                width,
+                                height,
+                                captured_at: Instant::now(),
+                                seq,
+                            });
+                            state.frame_cond.notify_all();
+                            frames += 1;
+                            let el = window_start.elapsed().as_secs_f64();
+                            if el >= 2.0 {
+                                state
+                                    .stream_fps
+                                    .store((frames as f64 / el).round() as u32, Ordering::Relaxed);
+                                frames = 0;
+                                window_start = Instant::now();
+                            }
+                        }
+                        Err(e) => {
+                            state.log(format!("Screen sharing encode error: {}", e));
+                            thread::sleep(Duration::from_millis(500));
+                        }
                     }
                 }
                 Err(e) => {
