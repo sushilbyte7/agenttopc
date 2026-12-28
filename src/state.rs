@@ -20,6 +20,7 @@ pub struct CapturedFrame {
     pub height: u32,
     pub captured_at: Instant,
     pub seq: u64,
+    pub capture_path: &'static str,
 }
 
 pub struct FrameSlot {

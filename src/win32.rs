@@ -542,10 +542,14 @@ pub fn capture_screen(
     max_width: u32,
     quality: u8,
     region: Option<Region>,
-) -> Result<(Vec<u8>, &'static str, u32, u32), String> {
+) -> Result<(Vec<u8>, &'static str, u32, u32, &'static str), String> {
+    let reg_tuple = region.map(|r| (r.x, r.y, r.w, r.h));
+    if let Ok((out, tw, th, path)) = crate::dxgi::capture_jpeg(max_width, quality, reg_tuple) {
+        return Ok((out, "jpeg", tw, th, path));
+    }
     let (bgra, tw, th) = capture_screen_bgra(max_width, region)?;
     let out = encode_bgra_jpeg(&bgra, tw, th, quality)?;
-    Ok((out, "jpeg", tw, th))
+    Ok((out, "jpeg", tw, th, "gdi"))
 }
 
 pub fn device_info(version: &str) -> Value {

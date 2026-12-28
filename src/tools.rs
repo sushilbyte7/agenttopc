@@ -315,7 +315,7 @@ fn safe_approved_path(state: &AppState, name: &str, allow_root: bool) -> Result<
 fn region_hash(x: f64, y: f64) -> Result<String, String> {
     let rx = (x - 0.15).clamp(0.02, 0.68);
     let ry = (y - 0.15).clamp(0.02, 0.68);
-    let (data, _, _, _) = win32::capture_screen(
+    let (data, _, _, _, _) = win32::capture_screen(
         480,
         40,
         Some(win32::Region {
@@ -445,13 +445,15 @@ fn capture_frame_obj(state: &AppState, args: &Value) -> Result<Value, ToolError>
         .unwrap_or(cur_q) as u8;
     let t0 = Instant::now();
     ensure_allowed(state, "screen_control")?;
-    let (data, fmt, w, h) = win32::capture_screen(mw, q, None).map_err(ToolError::Internal)?;
+    let (data, fmt, w, h, cap_path) =
+        win32::capture_screen(mw, q, None).map_err(ToolError::Internal)?;
     Ok(json!({
         "format": fmt,
         "width": w,
         "height": h,
         "ageMs": 0,
         "captureMs": t0.elapsed().as_millis() as u64,
+        "capturePath": cap_path,
         "fps": state.stream_fps.load(Ordering::Relaxed),
         "base64": B64.encode(data)
     }))
@@ -900,13 +902,14 @@ fn call_tool_impl(state: &Arc<AppState>, name: &str, args: &Value) -> Result<Val
             let q = get_u64(args, "quality", 70) as u8;
             ensure_allowed(state, "screen_control")?;
             // Border window uses WDA_EXCLUDEFROMCAPTURE so it never appears in captures.
-            let (data, fmt, w, h) =
+            let (data, fmt, w, h, cap_path) =
                 win32::capture_screen(max_w, q, None).map_err(ToolError::Internal)?;
             ensure_allowed(state, "screen_control")?;
             Ok(json!({
                 "format": fmt,
                 "width": w,
                 "height": h,
+                "capturePath": cap_path,
                 "base64": B64.encode(data)
             }))
         }
@@ -920,7 +923,7 @@ fn call_tool_impl(state: &Arc<AppState>, name: &str, args: &Value) -> Result<Val
                 if want_w != cur_w {
                     let t0 = Instant::now();
                     let q = get_u64(args, "quality", cur_q as u64) as u8;
-                    let (data, fmt, w, h) =
+                    let (data, fmt, w, h, cap_path) =
                         win32::capture_screen(want_w, q, None).map_err(ToolError::Internal)?;
                     ensure_allowed(state, "screen_sharing")?;
                     return Ok(json!({
@@ -929,6 +932,7 @@ fn call_tool_impl(state: &Arc<AppState>, name: &str, args: &Value) -> Result<Val
                         "height": h,
                         "ageMs": 0,
                         "captureMs": t0.elapsed().as_millis() as u64,
+                        "capturePath": cap_path,
                         "fps": state.stream_fps.load(Ordering::Relaxed),
                         "base64": B64.encode(data)
                     }));
@@ -962,6 +966,7 @@ fn call_tool_impl(state: &Arc<AppState>, name: &str, args: &Value) -> Result<Val
                 "width": frame.width,
                 "height": frame.height,
                 "ageMs": frame.captured_at.elapsed().as_millis() as u64,
+                "capturePath": frame.capture_path,
                 "fps": state.stream_fps.load(Ordering::Relaxed),
                 "base64": B64.encode(&*frame.data)
             }))
@@ -977,7 +982,7 @@ fn call_tool_impl(state: &Arc<AppState>, name: &str, args: &Value) -> Result<Val
             };
             let max_w = get_u64(args, "maxWidth", 1280) as u32;
             let q = get_u64(args, "quality", 75) as u8;
-            let (data, fmt, w, h) =
+            let (data, fmt, w, h, cap_path) =
                 win32::capture_screen(max_w, q, Some(reg)).map_err(ToolError::Internal)?;
             ensure_allowed(state, "screen_sharing")?;
             Ok(json!({
@@ -986,6 +991,7 @@ fn call_tool_impl(state: &Arc<AppState>, name: &str, args: &Value) -> Result<Val
                 "height": h,
                 "region": { "x": reg.x, "y": reg.y, "w": reg.w, "h": reg.h },
                 "captureMs": t0.elapsed().as_millis() as u64,
+                "capturePath": cap_path,
                 "base64": B64.encode(data)
             }))
         }

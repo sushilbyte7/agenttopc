@@ -2,6 +2,7 @@
 
 mod border;
 mod config;
+mod dxgi;
 mod pill;
 mod server;
 mod state;
