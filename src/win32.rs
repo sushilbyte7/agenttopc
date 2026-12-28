@@ -642,16 +642,7 @@ fn is_safe_app_id(id: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '!' | '\\' | ' '))
 }
 
-fn scan_uwp_apps_cached() -> Vec<(String, String)> {
-    static CACHE: OnceLock<Mutex<Option<(Instant, Vec<(String, String)>)>>> = OnceLock::new();
-    let cache = CACHE.get_or_init(|| Mutex::new(None));
-    if let Ok(guard) = cache.lock() {
-        if let Some((at, ref list)) = *guard {
-            if at.elapsed() < Duration::from_secs(60) {
-                return list.clone();
-            }
-        }
-    }
+fn scan_uwp_apps() -> Vec<(String, String)> {
     let mut found = Vec::new();
     if let Ok(out) = Command::new("powershell")
         .args([
@@ -679,13 +670,19 @@ fn scan_uwp_apps_cached() -> Vec<(String, String)> {
             }
         }
     }
-    if let Ok(mut guard) = cache.lock() {
-        *guard = Some((Instant::now(), found.clone()));
-    }
     found
 }
 
 pub fn scan_apps() -> Vec<Value> {
+    static APPS_CACHE: OnceLock<Mutex<Option<(Instant, Vec<Value>)>>> = OnceLock::new();
+    let cache = APPS_CACHE.get_or_init(|| Mutex::new(None));
+    if let Ok(guard) = cache.lock() {
+        if let Some((at, ref list)) = *guard {
+            if at.elapsed() < Duration::from_secs(60) {
+                return list.clone();
+            }
+        }
+    }
     let mut roots = Vec::new();
     for env in ["ProgramData", "APPDATA"] {
         if let Ok(base) = std::env::var(env) {
@@ -703,14 +700,15 @@ pub fn scan_apps() -> Vec<Value> {
     for root in roots {
         walk_shortcuts(&root, &mut seen, &mut apps);
     }
-    for (name, shell_path) in scan_uwp_apps_cached() {
+    for (name, shell_path) in scan_uwp_apps() {
         let key = name.to_lowercase();
         if seen.insert(key) {
             apps.push((name, shell_path));
         }
     }
     apps.sort_by(|a, b| a.0.to_lowercase().cmp(&b.0.to_lowercase()));
-    apps.into_iter()
+    let result: Vec<Value> = apps
+        .into_iter()
         .map(|(name, path)| {
             let is_uwp = path.starts_with("shell:AppsFolder\\");
             if is_uwp {
@@ -719,7 +717,11 @@ pub fn scan_apps() -> Vec<Value> {
                 json!({ "name": name, "path": path, "type": "shortcut" })
             }
         })
-        .collect()
+        .collect();
+    if let Ok(mut guard) = cache.lock() {
+        *guard = Some((Instant::now(), result.clone()));
+    }
+    result
 }
 
 fn walk_shortcuts(

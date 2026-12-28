@@ -103,6 +103,7 @@ pub struct AppState {
     pub frame_fps_target: AtomicU32,
     pub stream_fps: AtomicU32,
     pub frame_calls: AtomicU64,
+    pub last_frame_poll_ms: AtomicU64,
     pub latest_frame: Mutex<FrameSlot>,
     pub frame_cond: Condvar,
     pub auth_limiter: Mutex<AuthRateLimiter>,
@@ -138,6 +139,7 @@ impl AppState {
             frame_fps_target: AtomicU32::new(10),
             stream_fps: AtomicU32::new(0),
             frame_calls: AtomicU64::new(0),
+            last_frame_poll_ms: AtomicU64::new(0),
             latest_frame: Mutex::new(FrameSlot {
                 frame: None,
                 next_seq: 1,

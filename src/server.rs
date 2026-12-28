@@ -228,6 +228,8 @@ impl Read for MjpegReader {
                 self.finished = true;
                 return Ok(0);
             }
+            let now_ms = self.state.start_instant.elapsed().as_millis() as u64;
+            self.state.last_frame_poll_ms.store(now_ms, Ordering::Release);
             let guard = self.state.latest_frame.lock().unwrap();
             let frame = if guard.frame.as_ref().map(|f| f.seq) == Some(self.last_seq)
                 || guard.frame.is_none()
@@ -381,13 +383,19 @@ pub fn start_capture_thread(state: Arc<AppState>) {
             let t0 = Instant::now();
             let mw = state.frame_width.load(Ordering::Relaxed);
             let q = state.frame_quality.load(Ordering::Relaxed) as u8;
-            let target_fps = state.frame_fps_target.load(Ordering::Relaxed).max(1);
+            let configured_fps = state.frame_fps_target.load(Ordering::Relaxed).max(1);
+            // Adaptive idle FPS: if no agent polled screen.frame / /stream for >=2s, drop to 2 fps!
+            let now_ms = state.start_instant.elapsed().as_millis() as u64;
+            let last_poll = state.last_frame_poll_ms.load(Ordering::Acquire);
+            let is_idle = last_poll == 0 || now_ms.saturating_sub(last_poll) >= 2000;
+            let target_fps = if is_idle { configured_fps.min(2) } else { configured_fps };
             let frame_interval_ms = (1000 / target_fps).clamp(16, 500);
             let has_frame = state.latest_frame.lock().unwrap().frame.is_some();
             let force_encode = !has_frame || last_cfg != Some((mw, q));
+            let acquire_timeout_ms = if is_idle { 50 } else { frame_interval_ms };
 
-            // Event-driven DXGI path: blocks up to frame_interval_ms with ~0% idle CPU!
-            match crate::dxgi::capture_stream_tick(mw, q, frame_interval_ms, force_encode) {
+            // Event-driven DXGI path: blocks efficiently with ~0% idle CPU when static!
+            match crate::dxgi::capture_stream_tick(mw, q, acquire_timeout_ms, force_encode) {
                 crate::dxgi::StreamTick::Frame {
                     jpeg,
                     width,

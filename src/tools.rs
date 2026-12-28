@@ -916,6 +916,9 @@ fn call_tool_impl(state: &Arc<AppState>, name: &str, args: &Value) -> Result<Val
 
         "screen.frame" => {
             state.frame_calls.fetch_add(1, Ordering::Relaxed);
+            let now_ms = state.start_instant.elapsed().as_millis() as u64;
+            let prev_poll_ms = state.last_frame_poll_ms.swap(now_ms, Ordering::AcqRel);
+            let was_idle = prev_poll_ms == 0 || now_ms.saturating_sub(prev_poll_ms) >= 2000;
             let cur_w = state.frame_width.load(Ordering::Relaxed);
             let cur_q = state.frame_quality.load(Ordering::Relaxed) as u8;
             if let Some(want_w) = args.get("maxWidth").and_then(|v| v.as_u64()) {
@@ -937,6 +940,39 @@ fn call_tool_impl(state: &Arc<AppState>, name: &str, args: &Value) -> Result<Val
                         "base64": B64.encode(data)
                     }));
                 }
+            }
+            // First poll after idle (>=2s): capture a fresh frame immediately instead of returning a stale idle frame!
+            if was_idle {
+                let t0 = Instant::now();
+                let (data, fmt, w, h, cap_path) =
+                    win32::capture_screen(cur_w, cur_q, None).map_err(ToolError::Internal)?;
+                ensure_allowed(state, "screen_sharing")?;
+                let data_arc = Arc::new(data);
+                {
+                    let mut slot = state.latest_frame.lock().unwrap();
+                    let seq = slot.next_seq;
+                    slot.next_seq += 1;
+                    slot.frame = Some(crate::state::CapturedFrame {
+                        data: data_arc.clone(),
+                        format: fmt,
+                        width: w,
+                        height: h,
+                        captured_at: Instant::now(),
+                        seq,
+                        capture_path: cap_path,
+                    });
+                    state.frame_cond.notify_all();
+                }
+                return Ok(json!({
+                    "format": fmt,
+                    "width": w,
+                    "height": h,
+                    "ageMs": 0,
+                    "captureMs": t0.elapsed().as_millis() as u64,
+                    "capturePath": cap_path,
+                    "fps": state.stream_fps.load(Ordering::Relaxed),
+                    "base64": B64.encode(&*data_arc)
+                }));
             }
             let frame = {
                 let guard = state.latest_frame.lock().unwrap();

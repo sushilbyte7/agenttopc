@@ -260,6 +260,8 @@ struct DxgiInner {
     width: u32,
     height: u32,
     cached_bgra: Vec<u8>,
+    rgb_buf: Vec<u8>,
+    jpeg_buf: Vec<u8>,
     retry_after: Option<Instant>,
     forced_fail: bool,
 }
@@ -279,6 +281,8 @@ impl DxgiInner {
             width: 0,
             height: 0,
             cached_bgra: Vec::new(),
+            rgb_buf: Vec::new(),
+            jpeg_buf: Vec::new(),
             retry_after: None,
             forced_fail,
         }
@@ -572,9 +576,9 @@ fn state() -> &'static Mutex<DxgiInner> {
     DXGI.get_or_init(|| Mutex::new(DxgiInner::new()))
 }
 
-/// Crop + high-quality area/bilinear resize directly from full-res BGRA to RGB (no thin-stem drops!).
-/// Works identically for downsampling (e.g. 1920x1080 -> 1280x720) and upscaling regions.
-pub fn resize_bgra_to_rgb(
+/// Crop + high-quality area/bilinear resize directly from full-res BGRA into caller's reusable `rgb` Vec.
+/// Includes exact 2:1 (e.g. 1920x1080 -> 960x540) and 3:2 (e.g. 1920x1080 -> 1280x720) zero-division fast paths.
+pub fn resize_bgra_to_rgb_into(
     src: &[u8],
     sw: u32,
     sh: u32,
@@ -584,7 +588,8 @@ pub fn resize_bgra_to_rgb(
     crop_h: u32,
     tw: u32,
     th: u32,
-) -> Vec<u8> {
+    rgb: &mut Vec<u8>,
+) {
     let sw_u = sw as usize;
     let cw = crop_w.max(1) as usize;
     let ch = crop_h.max(1) as usize;
@@ -592,7 +597,10 @@ pub fn resize_bgra_to_rgb(
     let sy0 = sy.min(sh.saturating_sub(1)) as usize;
     let tw_u = tw.max(1) as usize;
     let th_u = th.max(1) as usize;
-    let mut rgb = vec![0u8; tw_u * th_u * 3];
+    let needed = tw_u * th_u * 3;
+    if rgb.len() != needed {
+        rgb.resize(needed, 0);
+    }
 
     if sx0 == 0 && sy0 == 0 && cw == sw_u && ch == sh as usize && tw_u == cw && th_u == ch {
         for (dst, px) in rgb.chunks_exact_mut(3).zip(src.chunks_exact(4)) {
@@ -600,7 +608,37 @@ pub fn resize_bgra_to_rgb(
             dst[1] = px[1];
             dst[2] = px[0];
         }
-        return rgb;
+        return;
+    }
+
+    // Ultra-fast exact 2:1 integer box-filter fast path (e.g. 1920x1080 -> 960x540)
+    // Averages each 2x2 source block into 1 RGB pixel with exact >> 2 shift (zero divisions, crisp text!).
+    if sx0 == 0
+        && sy0 == 0
+        && cw == sw_u
+        && ch == sh as usize
+        && cw == tw_u * 2
+        && ch == th_u * 2
+    {
+        let s_stride = sw_u * 4;
+        let d_stride = tw_u * 3;
+        for dy in 0..th_u {
+            let sy = dy * 2;
+            let r0 = &src[sy * s_stride..(sy + 1) * s_stride];
+            let r1 = &src[(sy + 1) * s_stride..(sy + 2) * s_stride];
+            let out_row = &mut rgb[dy * d_stride..(dy + 1) * d_stride];
+            for dx in 0..tw_u {
+                let s0 = dx * 8; // 2 pixels * 4 bytes
+                let d0 = dx * 3;
+                let b = (r0[s0] as u32 + r0[s0 + 4] as u32 + r1[s0] as u32 + r1[s0 + 4] as u32 + 2) >> 2;
+                let g = (r0[s0 + 1] as u32 + r0[s0 + 5] as u32 + r1[s0 + 1] as u32 + r1[s0 + 5] as u32 + 2) >> 2;
+                let r = (r0[s0 + 2] as u32 + r0[s0 + 6] as u32 + r1[s0 + 2] as u32 + r1[s0 + 6] as u32 + 2) >> 2;
+                out_row[d0] = r as u8;
+                out_row[d0 + 1] = g as u8;
+                out_row[d0 + 2] = b as u8;
+            }
+        }
+        return;
     }
 
     // Ultra-fast exact 3:2 integer area-average fast path (e.g. 1920x1080 -> 1280x720, 2560x1440 -> 1706x960)
@@ -626,11 +664,6 @@ pub fn resize_bgra_to_rgb(
             for bx in 0..blocks_x {
                 let s0 = bx * 12; // 3 pixels * 4 bytes
                 let d0 = bx * 6; // 2 pixels * 3 bytes
-                // Exact 3x3 -> 2x2 area weights sum to 9 per output pixel:
-                // (0,0): r0[0]*4 + r0[1]*2 + r1[0]*2 + r1[1]*1
-                // (0,1): r0[1]*2 + r0[2]*4 + r1[1]*1 + r1[2]*2
-                // (1,0): r1[0]*2 + r1[1]*1 + r2[0]*4 + r2[1]*2
-                // (1,1): r1[1]*1 + r1[2]*2 + r2[1]*2 + r2[2]*4
                 for c in 0..3 {
                     let sc = 2 - c; // BGRA -> RGB
                     let p00 = r0[s0 + sc] as u32;
@@ -649,7 +682,7 @@ pub fn resize_bgra_to_rgb(
                 }
             }
         }
-        return rgb;
+        return;
     }
 
     let x_ratio = cw as f32 / tw_u as f32;
@@ -736,7 +769,7 @@ pub fn resize_bgra_to_rgb(
                 row_out[out_i + 2] = (b_acc / w_tot).min(255) as u8;
             }
         }
-        return rgb;
+        return;
     }
 
     // Bilinear interpolation (for upscaled zoomed regions or mixed ratios)
@@ -777,7 +810,6 @@ pub fn resize_bgra_to_rgb(
             }
         }
     }
-    rgb
 }
 
 pub enum StreamTick {
@@ -795,91 +827,97 @@ pub enum StreamTick {
 }
 
 /// Captures a fresh frame on demand (for `screen.screenshot`, `screen.frame_region`, `returnFrame`).
+/// Reuses `rgb_buf` and `jpeg_buf` inside `DxgiInner` across frames (no per-frame scratch alloc!).
 /// Returns `Ok((jpeg, w, h, "dxgi"))` on success, or `Err(())` when caller should fall back to GDI.
 pub fn capture_jpeg(
     max_width: u32,
     quality: u8,
     region: Option<(f64, f64, f64, f64)>,
 ) -> Result<(Vec<u8>, u32, u32, &'static str), ()> {
-    // Remember whether this was already a first call so callers can track cleanly
-    let (rgb, tw, th) = {
-        let mut guard = state().lock().map_err(|_| ())?;
-        match guard.acquire(25) {
-            AcquireResult::NewFrame | AcquireResult::NoChange => {
-                let sw = guard.width;
-                let sh = guard.height;
-                if sw == 0 || sh == 0 || guard.cached_bgra.is_empty() {
-                    return Err(());
-                }
-                let (sx, sy, cw, ch, tw, th) = if let Some((rx, ry, rw, rh)) = region {
-                    let sx = ((rx * sw as f64) as u32).min(sw.saturating_sub(1));
-                    let sy = ((ry * sh as f64) as u32).min(sh.saturating_sub(1));
-                    let cw = ((rw * sw as f64) as u32).clamp(8, sw - sx);
-                    let ch = ((rh * sh as f64) as u32).clamp(8, sh - sy);
-                    let tw = max_width.min(cw * 2).max(160);
-                    let th = ((ch as f64 * tw as f64 / cw as f64) as u32).max(1);
-                    (sx, sy, cw, ch, tw, th)
-                } else {
-                    let tw = sw.min(max_width.max(160));
-                    let th = ((sh as f64 * tw as f64 / sw as f64) as u32).max(1);
-                    (0, 0, sw, sh, tw, th)
-                };
-                let rgb = resize_bgra_to_rgb(&guard.cached_bgra, sw, sh, sx, sy, cw, ch, tw, th);
-                (rgb, tw, th)
+    let mut guard = state().lock().map_err(|_| ())?;
+    match guard.acquire(25) {
+        AcquireResult::NewFrame | AcquireResult::NoChange => {
+            let sw = guard.width;
+            let sh = guard.height;
+            if sw == 0 || sh == 0 || guard.cached_bgra.is_empty() {
+                return Err(());
             }
-            AcquireResult::Failed => return Err(()),
+            let (sx, sy, cw, ch, tw, th) = if let Some((rx, ry, rw, rh)) = region {
+                let sx = ((rx * sw as f64) as u32).min(sw.saturating_sub(1));
+                let sy = ((ry * sh as f64) as u32).min(sh.saturating_sub(1));
+                let cw = ((rw * sw as f64) as u32).clamp(8, sw - sx);
+                let ch = ((rh * sh as f64) as u32).clamp(8, sh - sy);
+                let tw = max_width.min(cw * 2).max(160);
+                let th = ((ch as f64 * tw as f64 / cw as f64) as u32).max(1);
+                (sx, sy, cw, ch, tw, th)
+            } else {
+                let tw = sw.min(max_width.max(160));
+                let th = ((sh as f64 * tw as f64 / sw as f64) as u32).max(1);
+                (0, 0, sw, sh, tw, th)
+            };
+            let DxgiInner {
+                ref cached_bgra,
+                ref mut rgb_buf,
+                ref mut jpeg_buf,
+                ..
+            } = *guard;
+            resize_bgra_to_rgb_into(cached_bgra, sw, sh, sx, sy, cw, ch, tw, th, rgb_buf);
+            jpeg_buf.clear();
+            let q = quality.clamp(20, 92);
+            let encoder = jpeg_encoder::Encoder::new(&mut *jpeg_buf, q);
+            encoder
+                .encode(rgb_buf, tw as u16, th as u16, jpeg_encoder::ColorType::Rgb)
+                .map_err(|_| ())?;
+            Ok((jpeg_buf.clone(), tw, th, "dxgi"))
         }
-    };
-    let mut out = Vec::with_capacity((tw as usize * th as usize) / 3);
-    let q = quality.clamp(20, 92);
-    let encoder = jpeg_encoder::Encoder::new(&mut out, q);
-    encoder
-        .encode(&rgb, tw as u16, th as u16, jpeg_encoder::ColorType::Rgb)
-        .map_err(|_| ())?;
-    Ok((out, tw, th, "dxgi"))
+        AcquireResult::Failed => Err(()),
+    }
 }
 
 /// Efficient event-driven tick for the background screen-sharing thread.
-/// Blocks up to `timeout_ms` in `AcquireNextFrame`; returns `Unchanged` with zero resize/encode when idle.
+/// Reuses `rgb_buf` and `jpeg_buf` across frames; returns `Unchanged` with zero resize/encode when idle.
 pub fn capture_stream_tick(
     max_width: u32,
     quality: u8,
     timeout_ms: u32,
     force_encode: bool,
 ) -> StreamTick {
-    let (rgb, tw, th) = {
-        let mut guard = match state().lock() {
-            Ok(g) => g,
-            Err(_) => return StreamTick::Fallback,
-        };
-        let res = guard.acquire(timeout_ms);
-        match res {
-            AcquireResult::NoChange if !force_encode => return StreamTick::Unchanged,
-            AcquireResult::NewFrame | AcquireResult::NoChange => {
-                let sw = guard.width;
-                let sh = guard.height;
-                if sw == 0 || sh == 0 || guard.cached_bgra.is_empty() {
-                    return StreamTick::Fallback;
-                }
-                let tw = sw.min(max_width.max(160));
-                let th = ((sh as f64 * tw as f64 / sw as f64) as u32).max(1);
-                let rgb = resize_bgra_to_rgb(&guard.cached_bgra, sw, sh, 0, 0, sw, sh, tw, th);
-                (rgb, tw, th)
-            }
-            AcquireResult::Failed => return StreamTick::Fallback,
-        }
+    let mut guard = match state().lock() {
+        Ok(g) => g,
+        Err(_) => return StreamTick::Fallback,
     };
-    let mut out = Vec::with_capacity((tw as usize * th as usize) / 3);
-    let q = quality.clamp(20, 92);
-    let encoder = jpeg_encoder::Encoder::new(&mut out, q);
-    match encoder.encode(&rgb, tw as u16, th as u16, jpeg_encoder::ColorType::Rgb) {
-        Ok(()) => StreamTick::Frame {
-            jpeg: out,
-            width: tw,
-            height: th,
-            path: "dxgi",
-        },
-        Err(_) => StreamTick::Fallback,
+    let res = guard.acquire(timeout_ms);
+    match res {
+        AcquireResult::NoChange if !force_encode => StreamTick::Unchanged,
+        AcquireResult::NewFrame | AcquireResult::NoChange => {
+            let sw = guard.width;
+            let sh = guard.height;
+            if sw == 0 || sh == 0 || guard.cached_bgra.is_empty() {
+                return StreamTick::Fallback;
+            }
+            let tw = sw.min(max_width.max(160));
+            let th = ((sh as f64 * tw as f64 / sw as f64) as u32).max(1);
+            let DxgiInner {
+                ref cached_bgra,
+                ref mut rgb_buf,
+                ref mut jpeg_buf,
+                ..
+            } = *guard;
+            resize_bgra_to_rgb_into(cached_bgra, sw, sh, 0, 0, sw, sh, tw, th, rgb_buf);
+            jpeg_buf.clear();
+            let q = quality.clamp(20, 92);
+            let encoder = jpeg_encoder::Encoder::new(&mut *jpeg_buf, q);
+            match encoder.encode(rgb_buf, tw as u16, th as u16, jpeg_encoder::ColorType::Rgb) {
+                Ok(()) => StreamTick::Frame {
+                    jpeg: jpeg_buf.clone(),
+                    width: tw,
+                    height: th,
+                    path: "dxgi",
+                },
+                Err(_) => StreamTick::Fallback,
+            }
+        }
+        AcquireResult::Failed => StreamTick::Fallback,
     }
 }
 
@@ -888,6 +926,8 @@ pub fn reset() {
     if let Ok(mut guard) = state().lock() {
         guard.release_all();
         guard.cached_bgra.clear();
+        guard.rgb_buf.clear();
+        guard.jpeg_buf.clear();
         guard.retry_after = None;
     }
 }
