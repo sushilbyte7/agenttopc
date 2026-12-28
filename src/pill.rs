@@ -852,10 +852,10 @@ fn render_notch(ctx: &mut PillCtx) -> Option<Pixmap> {
         font_px,
         name_x,
         base_y,
-        "Muse",
+        "Agent",
         TEXT_PRIMARY,
     );
-    let name_w = measure_text(&ctx.fonts, &mut ctx.glyph_cache, 2, font_px, "Muse");
+    let name_w = measure_text(&ctx.fonts, &mut ctx.glyph_cache, 2, font_px, "Agent");
     let paused = ctx.state.sharing_paused.load(Ordering::SeqCst);
     let status_txt = if paused { "Paused" } else { "Working" };
     let status_col = lerp_col(STATUS_ACTIVE_TEXT, PAUSED_GREY, mix);
