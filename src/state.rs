@@ -77,6 +77,30 @@ pub struct UpdateInfo {
     pub html_url: String,
     pub download_url: String,
     pub size: u64,
+    pub published_at: String,
+    pub body: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReleaseCategory {
+    pub title: String,
+    pub items: Vec<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReleaseNotes {
+    pub version: String,
+    pub date: String,
+    pub html_url: String,
+    pub categories: Vec<ReleaseCategory>,
+    pub is_bundled_fallback: bool,
+}
+
+#[derive(Clone, Debug)]
+pub enum WhatsNewState {
+    Idle,
+    Loading,
+    Ready(ReleaseNotes),
 }
 
 #[derive(Clone, Debug)]
@@ -120,6 +144,8 @@ pub struct AppState {
     pub cached_ips: Mutex<Vec<String>>,
     pub update_status: Mutex<UpdateStatus>,
     pub available_update: Mutex<Option<UpdateInfo>>,
+    pub whats_new: Mutex<WhatsNewState>,
+    pub cached_release_notes: Mutex<Option<ReleaseNotes>>,
 }
 
 pub const WM_APP_REFRESH: u32 = 0x8000 + 42;
@@ -160,6 +186,8 @@ impl AppState {
             cached_ips: Mutex::new(Vec::new()),
             update_status: Mutex::new(UpdateStatus::Idle),
             available_update: Mutex::new(None),
+            whats_new: Mutex::new(WhatsNewState::Idle),
+            cached_release_notes: Mutex::new(None),
         })
     }
 

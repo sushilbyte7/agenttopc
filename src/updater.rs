@@ -1,6 +1,9 @@
 use crate::config::{APP_NAME, VERSION};
 use crate::server::stop_server;
-use crate::state::{AppState, UpdateInfo, UpdateStatus, WM_APP_REFRESH};
+use crate::state::{
+    AppState, ReleaseCategory, ReleaseNotes, UpdateInfo, UpdateStatus, WhatsNewState,
+    WM_APP_REFRESH,
+};
 use serde_json::Value;
 use std::fs;
 use std::os::windows::process::CommandExt;
@@ -13,6 +16,8 @@ use std::time::Duration;
 
 const DEFAULT_API_URL: &str =
     "https://api.github.com/repos/sushilbyte7/muse-connect/releases/latest";
+const DEFAULT_RELEASES_PAGE: &str = "https://github.com/sushilbyte7/muse-connect/releases/latest";
+const BUNDLED_CHANGES_MD: &str = include_str!("../CHANGES.md");
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const ASSET_NAME: &str = "MuseConnect.exe";
 
@@ -94,7 +99,15 @@ fn fetch_latest_release() -> Result<Option<UpdateInfo>, String> {
     let html_url = v
         .get("html_url")
         .and_then(|x| x.as_str())
-        .unwrap_or("https://github.com/sushilbyte7/muse-connect/releases/latest")
+        .unwrap_or(DEFAULT_RELEASES_PAGE)
+        .to_string();
+    let published_at = format_release_date(
+        v.get("published_at").and_then(|x| x.as_str()).unwrap_or(""),
+    );
+    let body = v
+        .get("body")
+        .and_then(|x| x.as_str())
+        .unwrap_or("")
         .to_string();
     let assets = v
         .get("assets")
@@ -120,7 +133,318 @@ fn fetch_latest_release() -> Result<Option<UpdateInfo>, String> {
         html_url,
         download_url,
         size,
+        published_at,
+        body,
     }))
+}
+
+fn format_release_date(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.len() >= 10 && trimmed.as_bytes()[4] == b'-' && trimmed.as_bytes()[7] == b'-' {
+        trimmed[..10].to_string()
+    } else {
+        String::new()
+    }
+}
+
+fn strip_markdown_inline(raw: &str) -> String {
+    // Convert [text](url) -> text, then remove common emphasis/code markers.
+    let mut out = String::with_capacity(raw.len());
+    let chars: Vec<char> = raw.chars().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        if chars[i] == '[' {
+            if let Some(close_b) = chars[i + 1..].iter().position(|&c| c == ']') {
+                let end_b = i + 1 + close_b;
+                if end_b + 1 < chars.len() && chars[end_b + 1] == '(' {
+                    if let Some(close_p) = chars[end_b + 2..].iter().position(|&c| c == ')') {
+                        for &c in &chars[i + 1..end_b] {
+                            out.push(c);
+                        }
+                        i = end_b + 2 + close_p + 1;
+                        continue;
+                    }
+                }
+            }
+        }
+        let ch = chars[i];
+        if ch != '`' {
+            out.push(ch);
+        }
+        i += 1;
+    }
+    out.replace("**", "")
+        .replace("__", "")
+        .trim()
+        .to_string()
+}
+
+fn clean_heading_title(raw: &str) -> String {
+    let stripped = strip_markdown_inline(raw);
+    let cleaned = stripped
+        .trim_matches(|c: char| !c.is_alphanumeric() && c != ' ' && c != '&' && c != '/' && c != '-')
+        .trim();
+    cleaned.to_string()
+}
+
+fn is_ignored_heading(title: &str) -> bool {
+    let low = title.to_ascii_lowercase();
+    low.is_empty()
+        || low.starts_with("full changelog")
+        || low == "downloads"
+        || low == "checksums"
+        || low == "sha256"
+        || low == "install"
+        || low == "installation"
+}
+
+fn extract_bullet_text(line: &str) -> Option<String> {
+    let t = line.trim();
+    if let Some(rest) = t
+        .strip_prefix("- ")
+        .or_else(|| t.strip_prefix("* "))
+        .or_else(|| t.strip_prefix("• "))
+        .or_else(|| t.strip_prefix("+ "))
+    {
+        let txt = strip_markdown_inline(rest);
+        if !txt.is_empty() {
+            return Some(txt);
+        }
+    }
+    // Numbered list item like "1. Foo"
+    let bytes = t.as_bytes();
+    let mut j = 0;
+    while j < bytes.len() && bytes[j].is_ascii_digit() {
+        j += 1;
+    }
+    if j > 0 && j + 1 < bytes.len() && bytes[j] == b'.' && bytes[j + 1] == b' ' {
+        let txt = strip_markdown_inline(&t[j + 2..]);
+        if !txt.is_empty() {
+            return Some(txt);
+        }
+    }
+    None
+}
+
+pub fn parse_release_notes(markdown: &str) -> Vec<ReleaseCategory> {
+    let mut categories: Vec<ReleaseCategory> = Vec::new();
+    let mut cur_title = String::new();
+    let mut cur_items: Vec<String> = Vec::new();
+    let mut in_code_block = false;
+
+    let flush = |cats: &mut Vec<ReleaseCategory>, title: &mut String, items: &mut Vec<String>| {
+        if !items.is_empty() {
+            let t = if title.is_empty() {
+                "Changes".to_string()
+            } else {
+                title.clone()
+            };
+            if !is_ignored_heading(&t) {
+                if let Some(existing) = cats.iter_mut().find(|c| c.title.eq_ignore_ascii_case(&t)) {
+                    existing.items.append(items);
+                } else {
+                    cats.push(ReleaseCategory {
+                        title: t,
+                        items: std::mem::take(items),
+                    });
+                }
+            } else {
+                items.clear();
+            }
+        }
+        items.clear();
+    };
+
+    for raw_line in markdown.lines() {
+        let line = raw_line.trim();
+        if line.starts_with("```") {
+            in_code_block = !in_code_block;
+            continue;
+        }
+        if in_code_block || line.is_empty() {
+            continue;
+        }
+
+        // Markdown heading (# / ## / ### / ####)
+        if line.starts_with('#') {
+            let heading = line.trim_start_matches('#').trim();
+            flush(&mut categories, &mut cur_title, &mut cur_items);
+            cur_title = clean_heading_title(heading);
+            continue;
+        }
+
+        // Standalone bold category line like "**Bug fixes**" or "**Bug fixes:**"
+        if line.starts_with("**") && line.ends_with("**") && line.len() > 4 && !line[2..line.len()-2].contains("**") {
+            flush(&mut categories, &mut cur_title, &mut cur_items);
+            cur_title = clean_heading_title(line);
+            continue;
+        }
+
+        if let Some(bullet) = extract_bullet_text(line) {
+            cur_items.push(bullet);
+        }
+    }
+    flush(&mut categories, &mut cur_title, &mut cur_items);
+    categories
+}
+
+fn extract_bundled_section(md: &str, version: &str) -> String {
+    let target = version.trim().trim_start_matches(['v', 'V']);
+    let mut collecting = false;
+    let mut out = String::new();
+    for line in md.lines() {
+        let t = line.trim();
+        if let Some(rest) = t.strip_prefix("## ") {
+            let ver = rest.trim().trim_start_matches(['v', 'V']);
+            if collecting {
+                break;
+            }
+            if ver == target || ver.starts_with(&format!("{} ", target)) {
+                collecting = true;
+                continue;
+            }
+        } else if collecting {
+            out.push_str(line);
+            out.push('\n');
+        }
+    }
+    out
+}
+
+pub fn bundled_release_notes() -> ReleaseNotes {
+    let section = extract_bundled_section(BUNDLED_CHANGES_MD, VERSION);
+    let mut categories = parse_release_notes(&section);
+    if categories.is_empty() {
+        // Fallback: plain non-empty lines from the current version section
+        let items: Vec<String> = section
+            .lines()
+            .map(strip_markdown_inline)
+            .filter(|s| !s.is_empty())
+            .collect();
+        if !items.is_empty() {
+            categories.push(ReleaseCategory {
+                title: "Changes".to_string(),
+                items,
+            });
+        }
+    }
+    if categories.is_empty() {
+        categories.push(ReleaseCategory {
+            title: "Changes".to_string(),
+            items: vec![format!("Running {} version {}.", APP_NAME, VERSION)],
+        });
+    }
+    ReleaseNotes {
+        version: VERSION.to_string(),
+        date: String::new(),
+        html_url: format!(
+            "https://github.com/sushilbyte7/muse-connect/releases/tag/v{}",
+            VERSION
+        ),
+        categories,
+        is_bundled_fallback: true,
+    }
+}
+
+fn fetch_release_notes_remote() -> Result<ReleaseNotes, String> {
+    let url = api_url();
+    let ua = format!("{}/{}", APP_NAME.replace(' ', ""), VERSION);
+    let out = Command::new("curl.exe")
+        .args([
+            "-sSL",
+            "--fail",
+            "--max-time",
+            "10",
+            "-A",
+            &ua,
+            "-H",
+            "Accept: application/vnd.github+json",
+            &url,
+        ])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .map_err(|e| e.to_string())?;
+    if !out.status.success() {
+        return Err("network error".to_string());
+    }
+    let raw = String::from_utf8_lossy(&out.stdout);
+    let v: Value = serde_json::from_str(&raw).map_err(|_| "invalid json".to_string())?;
+    let tag = v
+        .get("tag_name")
+        .and_then(|x| x.as_str())
+        .unwrap_or("")
+        .trim()
+        .trim_start_matches(['v', 'V']);
+    let version = if tag.is_empty() {
+        VERSION.to_string()
+    } else {
+        tag.to_string()
+    };
+    let date = format_release_date(
+        v.get("published_at").and_then(|x| x.as_str()).unwrap_or(""),
+    );
+    let html_url = v
+        .get("html_url")
+        .and_then(|x| x.as_str())
+        .unwrap_or(DEFAULT_RELEASES_PAGE)
+        .to_string();
+    let body = v.get("body").and_then(|x| x.as_str()).unwrap_or("");
+    let categories = parse_release_notes(body);
+    if categories.is_empty() {
+        return Err("empty release notes".to_string());
+    }
+    Ok(ReleaseNotes {
+        version,
+        date,
+        html_url,
+        categories,
+        is_bundled_fallback: false,
+    })
+}
+
+/// Loads release notes for the in-app What's new modal.
+/// Uses cached/prefetched notes first, fetches from GitHub if missing,
+/// and falls back seamlessly to the bundled CHANGES.md when offline or on failure.
+pub fn load_whats_new_async(state: Arc<AppState>) {
+    // 1. Return in-memory cached notes immediately if available
+    if let Some(cached) = state.cached_release_notes.lock().unwrap().clone() {
+        *state.whats_new.lock().unwrap() = WhatsNewState::Ready(cached);
+        state.notify_ui(WM_APP_REFRESH);
+        return;
+    }
+
+    // 2. Reuse body from already-fetched available update (zero extra network call)
+    if let Some(info) = state.available_update.lock().unwrap().clone() {
+        let categories = parse_release_notes(&info.body);
+        if !categories.is_empty() {
+            let notes = ReleaseNotes {
+                version: info.version,
+                date: info.published_at,
+                html_url: info.html_url,
+                categories,
+                is_bundled_fallback: false,
+            };
+            *state.cached_release_notes.lock().unwrap() = Some(notes.clone());
+            *state.whats_new.lock().unwrap() = WhatsNewState::Ready(notes);
+            state.notify_ui(WM_APP_REFRESH);
+            return;
+        }
+    }
+
+    *state.whats_new.lock().unwrap() = WhatsNewState::Loading;
+    state.notify_ui(WM_APP_REFRESH);
+
+    thread::spawn(move || {
+        let notes = match fetch_release_notes_remote() {
+            Ok(n) => {
+                *state.cached_release_notes.lock().unwrap() = Some(n.clone());
+                n
+            }
+            Err(_) => bundled_release_notes(),
+        };
+        *state.whats_new.lock().unwrap() = WhatsNewState::Ready(notes);
+        state.notify_ui(WM_APP_REFRESH);
+    });
 }
 
 /// Perform one silent update check in the background. No popups on failure or latest.
@@ -327,4 +651,71 @@ pub fn download_and_install_async(state: Arc<AppState>) {
 
         std::process::exit(0);
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_groups_categories_and_skips_empty() {
+        let md = r#"
+## New features
+- Added **in-app** What's new panel
+- Added `notch` glow
+
+## Empty section
+
+## Bug fixes
+- Fixed [scroll](https://example.com) jump
+- Fixed crash on pause
+* Fixed icon clipping
+• Fixed tray tooltip
+
+## Improvements
+1. Faster startup
+2. Cleaner spacing
+
+## Full Changelog
+https://github.com/example/compare/v1...v2
+"#;
+        let cats = parse_release_notes(md);
+        assert_eq!(cats.len(), 3);
+        assert_eq!(cats[0].title, "New features");
+        assert_eq!(cats[0].items.len(), 2);
+        assert_eq!(cats[0].items[0], "Added in-app What's new panel");
+        assert_eq!(cats[0].items[1], "Added notch glow");
+        assert_eq!(cats[1].title, "Bug fixes");
+        assert_eq!(cats[1].items.len(), 4);
+        assert_eq!(cats[1].items[0], "Fixed scroll jump");
+        assert_eq!(cats[2].title, "Improvements");
+        assert_eq!(cats[2].items.len(), 2);
+    }
+
+    #[test]
+    fn parse_bold_headings_and_leading_bullets() {
+        let md = "- Quick tweak\n\n**Security**\n- Hardened auth\n";
+        let cats = parse_release_notes(md);
+        assert_eq!(cats.len(), 2);
+        assert_eq!(cats[0].title, "Changes");
+        assert_eq!(cats[0].items, vec!["Quick tweak"]);
+        assert_eq!(cats[1].title, "Security");
+        assert_eq!(cats[1].items, vec!["Hardened auth"]);
+    }
+
+    #[test]
+    fn bundled_changelog_loads_for_current_version() {
+        let notes = bundled_release_notes();
+        assert_eq!(notes.version, VERSION);
+        assert!(notes.is_bundled_fallback);
+        assert!(!notes.categories.is_empty());
+        assert!(!notes.categories[0].items.is_empty());
+    }
+
+    #[test]
+    fn date_formatter_extracts_iso_day() {
+        assert_eq!(format_release_date("2026-12-27T10:22:33Z"), "2026-12-27");
+        assert_eq!(format_release_date(""), "");
+        assert_eq!(format_release_date("invalid"), "");
+    }
 }

@@ -2,7 +2,7 @@ use crate::config::{
     default_approved_folder, ensure_windows_autostart, save_config, APP_NAME, VERSION,
 };
 use crate::server::{start_server, stop_server};
-use crate::state::{AppState, UpdateStatus, WM_APP_LOG_FLUSH, WM_APP_REFRESH};
+use crate::state::{AppState, UpdateStatus, WhatsNewState, WM_APP_LOG_FLUSH, WM_APP_REFRESH};
 use crate::updater;
 use crate::win32::{clipboard_set_text, pick_folder, screen_size, shell_open, wide};
 use fontdue::{Font, FontSettings};
@@ -485,6 +485,11 @@ enum HitId {
     ToggleCheckUpdates,
     CheckUpdatesNow,
     SeeWhatsNew,
+    WhatsNewClose,
+    WhatsNewOpenGitHub,
+    WhatsNewScrollbar,
+    WhatsNewBackdrop,
+    WhatsNewBody,
     DoUpdate,
     QuitApp,
 }
@@ -535,6 +540,13 @@ struct UiCtx {
     log_drag_start_y: f32,
     log_drag_start_val: f32,
     power_modal_open: bool,
+    whats_new_modal_open: bool,
+    whats_new_scroll: f32,
+    whats_new_max_scroll: f32,
+    whats_new_rect: (f32, f32, f32, f32),
+    dragging_whats_new_scroll: bool,
+    whats_new_drag_start_y: f32,
+    whats_new_drag_start_val: f32,
     toast: Option<(String, Instant)>,
     timer_active: bool,
     log_timer_active: bool,
@@ -1323,6 +1335,35 @@ fn draw_wrapped(
         y += line_h;
     }
     y
+}
+
+fn wrap_lines(
+    fonts: &Fonts,
+    cache: &mut HashMap<(u8, u32, char), (fontdue::Metrics, Vec<u8>)>,
+    which: u8,
+    px: f32,
+    max_w: f32,
+    text: &str,
+) -> Vec<String> {
+    let mut lines = Vec::new();
+    let mut line = String::new();
+    for word in text.split_whitespace() {
+        let candidate = if line.is_empty() {
+            word.to_string()
+        } else {
+            format!("{} {}", line, word)
+        };
+        if measure_text(fonts, cache, which, px, &candidate, 0.0) <= max_w || line.is_empty() {
+            line = candidate;
+        } else {
+            lines.push(line);
+            line = word.to_string();
+        }
+    }
+    if !line.is_empty() {
+        lines.push(line);
+    }
+    lines
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2684,7 +2725,7 @@ fn render_dashboard(ctx: &mut UiCtx) -> Option<Pixmap> {
     stroke_rrect(&mut pm, 0.5, 0.5, wf - 1.0, hf - 1.0, 10.0 * s, 1.0, CARD_BORDER);
 
     // Hover tooltips for Copy & Eye icon buttons!
-    if !ctx.power_modal_open {
+    if !ctx.power_modal_open && !ctx.whats_new_modal_open {
         let tip_txt = match ctx.hovered {
             Some(HitId::CopyCodeIcon) => Some("Copy code"),
             Some(HitId::ToggleRevealCode) => {
@@ -2760,6 +2801,179 @@ fn render_dashboard(ctx: &mut UiCtx) -> Option<Pixmap> {
         draw_button(&mut pm, &mut ctx.hits, &ctx.fonts, &mut ctx.glyph_cache, h_on, p_on, HitId::PowerTurnOn, mx + 24.0 * s + bw + 10.0 * s, by, bw, bh, 10.0 * s, "Turn on", 12.5 * s, DANGER_SOLID, DANGER_SOLID_HOVER, DANGER_SOLID_PRESS, TEXT_PRIMARY, Some(DANGER_SOLID), true);
     }
 
+    // --- In-app What's New Modal (fits cleanly inside 760x534, scrollable) ---
+    if ctx.whats_new_modal_open {
+        ctx.hits.clear();
+        fill_rect(&mut pm, 0.0, 0.0, wf, hf, (0, 0, 0, 204));
+        // Clicking dimmed backdrop closes modal
+        ctx.hits.push(HitRect { id: HitId::WhatsNewBackdrop, x: 0.0, y: 0.0, w: wf, h: hf });
+
+        let mw = (wf - 76.0 * s).min(560.0 * s).max(360.0 * s);
+        let mh = (hf - 68.0 * s).min(436.0 * s).max(260.0 * s);
+        let mx = (wf - mw) * 0.5;
+        let my = (hf - mh) * 0.5;
+        render_card(&mut pm, mx, my, mw, mh, 14.0 * s, (16, 20, 22, 255), CARD_BORDER);
+        // Swallow clicks inside the modal body so they don't hit the backdrop
+        ctx.hits.push(HitRect { id: HitId::WhatsNewBody, x: mx, y: my, w: mw, h: mh });
+
+        let wn_state = ctx.state.whats_new.lock().unwrap().clone();
+
+        // Header
+        let hdr_h = 68.0 * s;
+        let ftr_h = 54.0 * s;
+        let pad = 22.0 * s;
+        draw_text(&mut pm, &ctx.fonts, &mut ctx.glyph_cache, 0, 19.0 * s, mx + pad, my + 31.0 * s, "What's new", TEXT_PRIMARY, 0.0, None);
+
+        // Subtitle: version + date (or bundled changelog notice)
+        let sub_txt = match &wn_state {
+            WhatsNewState::Ready(n) => {
+                if !n.date.is_empty() {
+                    format!("Version {}  \u{00B7}  {}", n.version, n.date)
+                } else if n.is_bundled_fallback {
+                    format!("Version {}  \u{00B7}  Bundled changelog", n.version)
+                } else {
+                    format!("Version {}", n.version)
+                }
+            }
+            WhatsNewState::Loading => "Fetching release notes...".to_string(),
+            WhatsNewState::Idle => format!("Version {}", VERSION),
+        };
+        draw_text(&mut pm, &ctx.fonts, &mut ctx.glyph_cache, 1, 11.5 * s, mx + pad, my + 52.0 * s, &sub_txt, TEXT_MUTED, 0.0, None);
+
+        // Header close X button
+        let cx_sz = 28.0 * s;
+        let cx_x = mx + mw - pad - cx_sz + 4.0 * s;
+        let cx_y = my + 18.0 * s;
+        let (h_wx, p_wx) = get_hit_anim(ctx, HitId::WhatsNewClose);
+        let x_bg = lerp_col((0, 0, 0, 0), SECONDARY_HOVER, h_wx);
+        if x_bg.3 > 0 {
+            fill_rrect(&mut pm, cx_x, cx_y, cx_sz, cx_sz, 8.0 * s, x_bg);
+        }
+        let x_col = lerp_col(TEXT_MUTED, TEXT_PRIMARY, (h_wx + p_wx * 0.2).clamp(0.0, 1.0));
+        draw_text_centered(&mut pm, &ctx.fonts, &mut ctx.glyph_cache, 2, 16.0 * s, cx_x, cx_y - 1.0 * s, cx_sz, cx_sz, "\u{00D7}", x_col);
+        ctx.hits.push(HitRect { id: HitId::WhatsNewClose, x: cx_x, y: cx_y, w: cx_sz, h: cx_sz });
+
+        // Header divider
+        fill_rect(&mut pm, mx + 1.0, my + hdr_h, mw - 2.0, 1.0, CARD_BORDER);
+
+        // Scrollable content area
+        let body_y = my + hdr_h + 1.0;
+        let body_h = (mh - hdr_h - ftr_h - 2.0).max(60.0 * s);
+        let body_clip = Some((mx + 2.0 * s, body_y, mw - 4.0 * s, body_h));
+        let inner_w = mw - pad * 2.0 - 12.0 * s; // reserve space for thin scrollbar
+        ctx.whats_new_rect = (mx, body_y, mw, body_h);
+
+        match &wn_state {
+            WhatsNewState::Loading => {
+                ctx.whats_new_max_scroll = 0.0;
+                ctx.whats_new_scroll = 0.0;
+                draw_text_centered(&mut pm, &ctx.fonts, &mut ctx.glyph_cache, 1, 12.5 * s, mx, body_y, mw, body_h, "Loading release notes...", TEXT_MUTED);
+            }
+            WhatsNewState::Ready(notes) => {
+                // Pre-wrap all bullets to measure exact scrollable height
+                let line_h = 17.5 * s;
+                let bullet_gap = 5.0 * s;
+                let cat_gap = 14.0 * s;
+                let text_x = mx + pad + 12.0 * s;
+                let wrap_w = (inner_w - 12.0 * s).max(120.0 * s);
+
+                let mut wrapped_cats: Vec<(String, Vec<Vec<String>>)> = Vec::with_capacity(notes.categories.len());
+                let mut total_h = 14.0 * s; // top pad
+                for (ci, cat) in notes.categories.iter().enumerate() {
+                    if cat.items.is_empty() {
+                        continue;
+                    }
+                    if ci > 0 {
+                        total_h += cat_gap;
+                    }
+                    total_h += 24.0 * s; // category heading height
+                    let mut cat_lines = Vec::with_capacity(cat.items.len());
+                    for item in &cat.items {
+                        let ls = wrap_lines(&ctx.fonts, &mut ctx.glyph_cache, 1, 12.0 * s, wrap_w, item);
+                        total_h += ls.len() as f32 * line_h + bullet_gap;
+                        cat_lines.push(ls);
+                    }
+                    wrapped_cats.push((format!("{} ({})", cat.title, cat.items.len()), cat_lines));
+                }
+                total_h += 10.0 * s; // bottom pad
+
+                ctx.whats_new_max_scroll = (total_h - body_h).max(0.0);
+                ctx.whats_new_scroll = ctx.whats_new_scroll.clamp(0.0, ctx.whats_new_max_scroll);
+
+                let mut cy = body_y + 14.0 * s - ctx.whats_new_scroll;
+                for (ci, (heading, cat_lines)) in wrapped_cats.iter().enumerate() {
+                    if ci > 0 {
+                        cy += cat_gap;
+                    }
+                    // Category heading (bold + mint accent with count in brackets)
+                    if cy + 20.0 * s >= body_y && cy - 20.0 * s <= body_y + body_h {
+                        draw_text(&mut pm, &ctx.fonts, &mut ctx.glyph_cache, 2, 13.0 * s, mx + pad, cy + 13.0 * s, heading, MINT, 0.0, body_clip);
+                    }
+                    cy += 24.0 * s;
+
+                    for lines in cat_lines {
+                        let dot_y = cy + 8.5 * s;
+                        if dot_y >= body_y && dot_y <= body_y + body_h {
+                            fill_rrect(&mut pm, mx + pad + 2.0 * s, dot_y - 2.0 * s, 4.0 * s, 4.0 * s, 2.0 * s, MINT);
+                        }
+                        for ln in lines {
+                            if cy + line_h >= body_y && cy - 4.0 * s <= body_y + body_h {
+                                draw_text(&mut pm, &ctx.fonts, &mut ctx.glyph_cache, 1, 12.0 * s, text_x, cy + 12.0 * s, ln, TEXT_PRIMARY, 0.0, body_clip);
+                            }
+                            cy += line_h;
+                        }
+                        cy += bullet_gap;
+                    }
+                }
+
+                // Thin dark modal scrollbar when content overflows
+                if ctx.whats_new_max_scroll > 1.0 && body_h > 32.0 * s {
+                    let sb_w = 5.0 * s;
+                    let sb_x = mx + mw - 10.0 * s;
+                    let sb_y = body_y + 8.0 * s;
+                    let sb_h = body_h - 16.0 * s;
+                    let thumb_h = (sb_h * (body_h / total_h)).max(28.0 * s).min(sb_h);
+                    let thumb_y = sb_y + (sb_h - thumb_h) * (ctx.whats_new_scroll / ctx.whats_new_max_scroll);
+                    let tc = if ctx.dragging_whats_new_scroll || ctx.hovered == Some(HitId::WhatsNewScrollbar) {
+                        (120, 130, 136, 220)
+                    } else {
+                        (76, 84, 88, 175)
+                    };
+                    fill_rrect(&mut pm, sb_x, sb_y, sb_w, sb_h, sb_w * 0.5, (255, 255, 255, 16));
+                    fill_rrect(&mut pm, sb_x, thumb_y, sb_w, thumb_h, sb_w * 0.5, tc);
+                    ctx.hits.push(HitRect { id: HitId::WhatsNewScrollbar, x: sb_x - 4.0 * s, y: sb_y, w: sb_w + 8.0 * s, h: sb_h });
+                }
+            }
+            WhatsNewState::Idle => {
+                ctx.whats_new_max_scroll = 0.0;
+                ctx.whats_new_scroll = 0.0;
+            }
+        }
+
+        // Footer divider
+        let ftr_y = my + mh - ftr_h;
+        fill_rect(&mut pm, mx + 1.0, ftr_y, mw - 2.0, 1.0, CARD_BORDER);
+
+        // Subtle "Open on GitHub" link on left
+        let gh_lbl = "Open on GitHub";
+        let gh_w = measure_text(&ctx.fonts, &mut ctx.glyph_cache, 1, 11.5 * s, gh_lbl, 0.0) + 12.0 * s;
+        let gh_h = 30.0 * s;
+        let gh_x = mx + pad - 6.0 * s;
+        let gh_y = ftr_y + (ftr_h - gh_h) * 0.5;
+        let (h_gh, _p_gh) = get_hit_anim(ctx, HitId::WhatsNewOpenGitHub);
+        let gh_col = lerp_col(TEXT_MUTED, MINT, h_gh);
+        draw_text_centered(&mut pm, &ctx.fonts, &mut ctx.glyph_cache, 1, 11.5 * s, gh_x, gh_y, gh_w, gh_h, gh_lbl, gh_col);
+        ctx.hits.push(HitRect { id: HitId::WhatsNewOpenGitHub, x: gh_x, y: gh_y, w: gh_w, h: gh_h });
+
+        // Close button on right
+        let cb_w = 96.0 * s;
+        let cb_h = 34.0 * s;
+        let cb_x = mx + mw - pad - cb_w;
+        let cb_y = ftr_y + (ftr_h - cb_h) * 0.5;
+        let (h_wc, p_wc) = get_hit_anim(ctx, HitId::WhatsNewClose);
+        draw_button(&mut pm, &mut ctx.hits, &ctx.fonts, &mut ctx.glyph_cache, h_wc, p_wc, HitId::WhatsNewClose, cb_x, cb_y, cb_w, cb_h, 10.0 * s, "Close", 12.0 * s, SECONDARY, SECONDARY_HOVER, SECONDARY_PRESS, TEXT_PRIMARY, Some(SECONDARY_BORDER), true);
+    }
+
     Some(pm)
 }
 
@@ -2781,7 +2995,7 @@ fn blit_pixmap(hwnd: HWND, ctx: &mut UiCtx, pm: &Pixmap) {
     }
     let mut ps: PAINTSTRUCT = unsafe { std::mem::zeroed() };
     unsafe {
-        if !ctx.power_modal_open && !ctx.icon_sidebar.is_null() {
+        if !ctx.power_modal_open && !ctx.whats_new_modal_open && !ctx.icon_sidebar.is_null() {
             let s = ctx.scale;
             let sz = (24.0 * s).round() as i32;
             let ix = (18.0 * s).round() as i32;
@@ -2973,10 +3187,34 @@ fn handle_click(hwnd: HWND, ctx: &mut UiCtx, id: HitId) {
             updater::check_now_async(ctx.state.clone(), false);
         }
         HitId::SeeWhatsNew => {
-            if let Some(info) = ctx.state.available_update.lock().unwrap().clone() {
-                let _ = shell_open(&info.html_url);
-            }
+            ctx.whats_new_modal_open = true;
+            ctx.whats_new_scroll = 0.0;
+            updater::load_whats_new_async(ctx.state.clone());
         }
+        HitId::WhatsNewClose | HitId::WhatsNewBackdrop => {
+            ctx.whats_new_modal_open = false;
+            ctx.dragging_whats_new_scroll = false;
+        }
+        HitId::WhatsNewOpenGitHub => {
+            let url = match ctx.state.whats_new.lock().unwrap().clone() {
+                WhatsNewState::Ready(n) => n.html_url,
+                _ => ctx
+                    .state
+                    .available_update
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .map(|i| i.html_url.clone())
+                    .unwrap_or_else(|| {
+                        format!(
+                            "https://github.com/sushilbyte7/muse-connect/releases/tag/v{}",
+                            VERSION
+                        )
+                    }),
+            };
+            let _ = shell_open(&url);
+        }
+        HitId::WhatsNewScrollbar | HitId::WhatsNewBody => {}
         HitId::DoUpdate => {
             updater::download_and_install_async(ctx.state.clone());
         }
@@ -3467,6 +3705,10 @@ unsafe extern "system" fn wndproc(
                             if ctx.power_modal_open {
                                 ctx.power_modal_open = false;
                                 InvalidateRect(hwnd, std::ptr::null(), 0);
+                            } else if ctx.whats_new_modal_open {
+                                ctx.whats_new_modal_open = false;
+                                ctx.dragging_whats_new_scroll = false;
+                                InvalidateRect(hwnd, std::ptr::null(), 0);
                             }
                         }
                     }
@@ -3481,7 +3723,14 @@ unsafe extern "system" fn wndproc(
             if let Some(m) = UI_STATE.get() {
                 if let Ok(mut g) = m.lock() {
                     if let Some(ctx) = g.as_mut() {
-                        if ctx.dragging_log_scroll && ctx.log_max_scroll > 0.0 && ctx.log_expanded {
+                        if ctx.dragging_whats_new_scroll && ctx.whats_new_max_scroll > 0.0 {
+                            let dy = y - ctx.whats_new_drag_start_y;
+                            let ratio = dy / ctx.whats_new_rect.3.max(1.0);
+                            ctx.whats_new_scroll = (ctx.whats_new_drag_start_val
+                                + ratio * ctx.whats_new_max_scroll)
+                                .clamp(0.0, ctx.whats_new_max_scroll);
+                            need_repaint = true;
+                        } else if ctx.dragging_log_scroll && ctx.log_max_scroll > 0.0 && ctx.log_expanded {
                             let dy = y - ctx.log_drag_start_y;
                             let ratio = dy / ctx.log_rect.3.max(1.0);
                             ctx.log_scroll = (ctx.log_drag_start_val + ratio * ctx.log_max_scroll)
@@ -3527,7 +3776,11 @@ unsafe extern "system" fn wndproc(
                 if let Ok(mut g) = m.lock() {
                     if let Some(ctx) = g.as_mut() {
                         let h = find_hit(&ctx.hits, x, y);
-                        if h == Some(HitId::LogScrollbar) {
+                        if h == Some(HitId::WhatsNewScrollbar) {
+                            ctx.dragging_whats_new_scroll = true;
+                            ctx.whats_new_drag_start_y = y;
+                            ctx.whats_new_drag_start_val = ctx.whats_new_scroll;
+                        } else if h == Some(HitId::LogScrollbar) {
                             ctx.dragging_log_scroll = true;
                             ctx.log_drag_start_y = y;
                             ctx.log_drag_start_val = ctx.log_scroll;
@@ -3556,6 +3809,7 @@ unsafe extern "system" fn wndproc(
                     if let Some(ctx) = g.as_mut() {
                         ctx.dragging_log_scroll = false;
                         ctx.dragging_page_scroll = false;
+                        ctx.dragging_whats_new_scroll = false;
                         let was = ctx.pressed;
                         let now_hit = find_hit(&ctx.hits, x, y);
                         update_hover_press_springs(hwnd, ctx, now_hit, None);
@@ -3658,7 +3912,12 @@ unsafe extern "system" fn wndproc(
                             && cx <= lx + lw
                             && cy >= ly
                             && cy <= ly + lh;
-                        if over_log && ctx.log_max_scroll > 0.0 {
+                        if ctx.whats_new_modal_open {
+                            if ctx.whats_new_max_scroll > 0.0 {
+                                ctx.whats_new_scroll = (ctx.whats_new_scroll + step)
+                                    .clamp(0.0, ctx.whats_new_max_scroll);
+                            }
+                        } else if over_log && ctx.log_max_scroll > 0.0 {
                             ctx.log_scroll = (ctx.log_scroll + step).clamp(0.0, ctx.log_max_scroll);
                         } else if ctx.page_max_scroll > 0.0 {
                             ctx.page_scroll =
@@ -3837,6 +4096,13 @@ pub fn create_dashboard_window(state: Arc<AppState>) -> HWND {
         log_drag_start_y: 0.0,
         log_drag_start_val: 0.0,
         power_modal_open: false,
+        whats_new_modal_open: false,
+        whats_new_scroll: 0.0,
+        whats_new_max_scroll: 0.0,
+        whats_new_rect: (0.0, 0.0, 0.0, 0.0),
+        dragging_whats_new_scroll: false,
+        whats_new_drag_start_y: 0.0,
+        whats_new_drag_start_val: 0.0,
         toast: None,
         timer_active: false,
         log_timer_active: false,
