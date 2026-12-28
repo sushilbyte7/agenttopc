@@ -28,21 +28,42 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 
 const WDA_EXCLUDEFROMCAPTURE: u32 = 0x0000_0011;
 const ANIM_TIMER_ID: usize = 11;
-const ANIM_TICK_MS: u32 = 16;
+const ANIM_TICK_MS: u32 = 16; // smooth 60fps for springs / morph / fade
+const BREATH_TICK_MS: u32 = 33; // ~30fps for subtle Active breathing
 
-// Fused top-notch dimensions (logical CSS px, scaled by monitor DPI)
+// Exact reference notch dimensions (logical CSS px, scaled by monitor DPI)
 const BEZEL_W: f32 = 6.0;
 const NOTCH_W: f32 = 300.0;
 const NOTCH_H: f32 = 42.0;
-const SHOULDER_R: f32 = 14.0;
-const BOT_R: f32 = 14.0;
-const WIN_BASE_W: f32 = NOTCH_W + SHOULDER_R * 2.0; // 328px (includes concave shoulders)
+const SHOULDER_R: f32 = 17.0; // measured ~17.4px CSS concave shoulder radius
+const BOT_R: f32 = 18.0; // measured ~18.3px CSS bottom convex corner radius
+const GLOW_FALLOFF_PX: f32 = 26.0; // ~26px CSS continuous glow spread
+const GLOW_PAD: f32 = 28.0; // transparent margin around silhouette for full glow
+const WIN_BASE_W: f32 = NOTCH_W + (SHOULDER_R + GLOW_PAD) * 2.0; // 390px logical
 const PANEL_EXTRA_H: f32 = 54.0;
 
-// Matching grey border palette
-const NOTCH_BG: (u8, u8, u8, u8) = (11, 11, 12, 255); // #0b0b0c
+// Exact reference notch glow profile (stronger than border: peak ~#928a8c vs border ~#7c7677)
+// Matches CSS drop-shadow(0 0 2px 90%) + drop-shadow(0 0 12px 70%) on #E4DBD2 over dark bg.
+const ACTIVE_GLOW_RGB: (f32, f32, f32) = (228.0 / 255.0, 219.0 / 255.0, 210.0 / 255.0); // #E4DBD2
+const PAUSED_GLOW_RGB: (f32, f32, f32) = (138.0 / 255.0, 141.0 / 255.0, 145.0 / 255.0); // #8a8d91
+const PAUSED_INTENSITY_SCALE: f32 = 0.35; // 35% of Active intensity
+const PAUSED_SPREAD_RATIO: f32 = 0.5; // half spread (13px CSS)
+const NOTCH_GLOW_STOPS: [(f32, f32); 8] = [
+    (0.0, 0.62),
+    (1.0, 0.58),
+    (2.0, 0.50),
+    (4.0, 0.36),
+    (6.0, 0.27),
+    (10.0, 0.18),
+    (16.0, 0.10),
+    (26.0, 0.00),
+];
+
+// Reference colors & typography
+const NOTCH_BG: (u8, u8, u8, u8) = (11, 11, 12, 255); // #0b0b0c opaque
 const ACTIVE_DOT: (u8, u8, u8, u8) = (228, 219, 210, 255); // #E4DBD2
 const PAUSED_GREY: (u8, u8, u8, u8) = (138, 141, 145, 255); // #8a8d91
+const STATUS_ACTIVE_TEXT: (u8, u8, u8, u8) = (171, 171, 171, 255); // #ababab (reference Working...)
 const SECONDARY: (u8, u8, u8, u8) = (32, 33, 36, 255);
 const SECONDARY_HOVER: (u8, u8, u8, u8) = (46, 48, 52, 255);
 const SECONDARY_PRESS: (u8, u8, u8, u8) = (24, 25, 28, 255);
@@ -50,7 +71,7 @@ const SECONDARY_BORDER: (u8, u8, u8, u8) = (255, 255, 255, 34); // #ffffff22
 const ACCENT_HOVER: (u8, u8, u8, u8) = (240, 233, 226, 255);
 const ACCENT_PRESS: (u8, u8, u8, u8) = (206, 196, 186, 255);
 const ACCENT_INK: (u8, u8, u8, u8) = (11, 11, 12, 255);
-const TEXT_PRIMARY: (u8, u8, u8, u8) = (255, 255, 255, 255);
+const TEXT_PRIMARY: (u8, u8, u8, u8) = (255, 255, 255, 255); // #ffffff
 const TEXT_DIM: (u8, u8, u8, u8) = (163, 173, 177, 255);
 const ROW_DIVIDER: (u8, u8, u8, u8) = (255, 255, 255, 23); // #ffffff17
 const STOP_BTN: (u8, u8, u8, u8) = (201, 53, 63, 255); // #c9353f
@@ -62,6 +83,8 @@ const DISABLED_FG: (u8, u8, u8, u8) = (118, 126, 130, 255);
 // Animation timings (matching border.rs)
 const MORPH_DURATION_SECS: f32 = 0.52;
 const PAUSE_FADE_SECS: f32 = 0.28;
+const BREATH_PERIOD_SECS: f32 = 3.5;
+const BREATH_DEPTH: f32 = 0.13; // ~13% subtle opacity variation (Active only)
 
 // Spring parameters (UI feedback + panel expand)
 const FEEDBACK_OMEGA: f32 = 32.0;
@@ -173,6 +196,7 @@ struct PillCtx {
     scale: f32,
     win_w: i32,
     win_h: i32,
+    body_h: f32,
     pos_x: i32,
     pos_y: i32,
     notch_x_ratio: f32,
@@ -184,11 +208,13 @@ struct PillCtx {
     show_target: f32,
     /// Active <-> Paused linear progress (0.0 = Working, 1.0 = Paused)
     pause_mix: f32,
+    /// Accumulated time (seconds) for Active slow breathing
+    breath_t: f32,
     drag_active: bool,
     drag_moved: bool,
     drag_start_pt_x: i32,
     drag_start_win_x: i32,
-    timer_active: bool,
+    timer_ms: u32,
     last_tick: Instant,
     hdc_mem: *mut core::ffi::c_void,
     hbm: *mut core::ffi::c_void,
@@ -237,6 +263,34 @@ fn morph_ease(t: f32) -> f32 {
     cubic_bezier_ease(t, 0.22, 1.0, 0.36, 1.0)
 }
 
+fn active_glow_alpha(d_logical: f32) -> f32 {
+    if d_logical <= 0.0 {
+        return NOTCH_GLOW_STOPS[0].1;
+    }
+    if d_logical >= GLOW_FALLOFF_PX {
+        return 0.0;
+    }
+    for win in NOTCH_GLOW_STOPS.windows(2) {
+        let (d0, a0) = win[0];
+        let (d1, a1) = win[1];
+        if d_logical <= d1 {
+            let f = (d_logical - d0) / (d1 - d0);
+            return a0 + (a1 - a0) * f;
+        }
+    }
+    0.0
+}
+
+fn paused_glow_alpha(d_logical: f32) -> f32 {
+    active_glow_alpha(d_logical / PAUSED_SPREAD_RATIO) * PAUSED_INTENSITY_SCALE
+}
+
+fn breath_factor(breath_t: f32, pause_eased: f32) -> f32 {
+    let wave = 0.5 * (1.0 - (std::f32::consts::TAU * breath_t / BREATH_PERIOD_SECS).cos());
+    let active_mul = 1.0 - BREATH_DEPTH * wave;
+    active_mul * (1.0 - pause_eased) + 1.0 * pause_eased
+}
+
 fn lerp_u8(a: u8, b: u8, t: f32) -> u8 {
     let t = t.clamp(0.0, 1.0);
     (a as f32 + (b as f32 - a as f32) * t).round().clamp(0.0, 255.0) as u8
@@ -255,23 +309,45 @@ fn color(c: (u8, u8, u8, u8)) -> Color {
     Color::from_rgba8(c.0, c.1, c.2, c.3)
 }
 
-fn ensure_timer(hwnd: HWND, ctx: &mut PillCtx) {
-    if !ctx.timer_active {
-        ctx.last_tick = Instant::now();
-        unsafe {
-            SetTimer(hwnd, ANIM_TIMER_ID, ANIM_TICK_MS, None);
-        }
-        ctx.timer_active = true;
+fn set_timer_ms(hwnd: HWND, ctx: &mut PillCtx, want_ms: u32) {
+    if want_ms == ctx.timer_ms {
+        return;
     }
-}
-
-fn stop_timer(hwnd: HWND, ctx: &mut PillCtx) {
-    if ctx.timer_active {
+    if ctx.timer_ms != 0 {
         unsafe {
             KillTimer(hwnd, ANIM_TIMER_ID);
         }
-        ctx.timer_active = false;
+        ctx.timer_ms = 0;
     }
+    if want_ms != 0 {
+        ctx.last_tick = Instant::now();
+        unsafe {
+            SetTimer(hwnd, ANIM_TIMER_ID, want_ms, None);
+        }
+        ctx.timer_ms = want_ms;
+    }
+}
+
+fn desired_timer_ms(ctx: &PillCtx) -> u32 {
+    let show_anim = (ctx.show_target - ctx.show_t).abs() > 0.001;
+    let target_mix = if ctx.state.sharing_paused.load(Ordering::SeqCst) {
+        1.0
+    } else {
+        0.0
+    };
+    let pause_anim = (target_mix - ctx.pause_mix).abs() > 0.001;
+    let ui_anim = !ctx.expand_anim.is_settled() || ctx.anims.values().any(|a| !a.is_settled());
+    if show_anim || pause_anim || ui_anim {
+        return ANIM_TICK_MS;
+    }
+    if ctx.visible && ctx.show_target > 0.5 && target_mix < 0.5 {
+        return BREATH_TICK_MS;
+    }
+    0
+}
+
+fn stop_timer(hwnd: HWND, ctx: &mut PillCtx) {
+    set_timer_ms(hwnd, ctx, 0);
 }
 
 fn get_anim(ctx: &PillCtx, id: HitId) -> (f32, f32) {
@@ -322,12 +398,13 @@ fn set_hover_press(hwnd: HWND, ctx: &mut PillCtx, nh: Option<HitId>, np: Option<
         ctx.pressed = np;
     }
     if changed {
-        ensure_timer(hwnd, ctx);
+        set_timer_ms(hwnd, ctx, ANIM_TICK_MS);
     }
 }
 
+/// Aligns the notch body flush against the screen's 6px left/right bezel edges.
 fn notch_x_bounds(screen_w: i32, win_w: i32, scale: f32) -> (i32, i32) {
-    let inset = ((SHOULDER_R - BEZEL_W) * scale).round() as i32;
+    let inset = ((GLOW_PAD + SHOULDER_R - BEZEL_W) * scale).round() as i32;
     let min_x = -inset;
     let max_x = (screen_w - win_w + inset).max(min_x);
     (min_x, max_x)
@@ -348,68 +425,94 @@ fn notch_ratio_from_x(screen_w: i32, win_w: i32, scale: f32, pos_x: i32) -> f32 
     }
 }
 
-/// Anti-aliased coverage `[0, 1]` of the fused top notch (top bezel seam + concave shoulders + rounded bottom).
-fn notch_mask_cov(
+/// Signed distance to the fused notch + concave shoulders silhouette (in physical px).
+/// Returns `< 0` inside opaque `#0b0b0c` notch/shoulder/bezel, `> 0` outside in glow/screen.
+fn notch_silhouette_sd(
     px: f32,
     py: f32,
     w: f32,
-    h: f32,
+    body_h: f32,
     bezel_h: f32,
     shoulder_r: f32,
     bot_r: f32,
+    glow_pad: f32,
 ) -> f32 {
-    let left = shoulder_r;
-    let right = (w - shoulder_r).max(left);
-    if py < 0.0 || py > h || px < 0.0 || px > w {
-        return 0.0;
-    }
-    if py <= bezel_h {
-        return 1.0;
-    }
-    // Left concave shoulder connecting bezel bottom (0, bezel_h) to notch left edge (shoulder_r, bezel_h + shoulder_r)
-    if px < left {
-        if py >= bezel_h + shoulder_r {
-            return 0.0;
+    let sh_l = glow_pad;
+    let left = glow_pad + shoulder_r;
+    let right = w - glow_pad - shoulder_r;
+
+    // Mirror horizontally around center (symmetric notch)
+    let x = if px > w * 0.5 { w - px } else { px };
+    let r_bot = bot_r.min((right - left) * 0.5).min((body_h - bezel_h).max(0.0)).max(0.0);
+
+    // Inside top bezel strip: opaque only across [sh_l, sh_r]; fully transparent in outer glow_pad
+    if py < bezel_h {
+        if x >= sh_l {
+            return -(bezel_h - py).max(0.001);
         }
-        let dx = px;
-        let dy = py - (bezel_h + shoulder_r);
+        return GLOW_FALLOFF_PX + 1.0;
+    }
+
+    let scx = sh_l;
+    let scy = bezel_h + shoulder_r;
+
+    // Main notch body horizontal zone (x >= left): rounded bottom edge SDF
+    if x >= left {
+        let cx = left + r_bot;
+        let cy = body_h - r_bot;
+        if py >= cy && x < cx {
+            // Bottom-left rounded convex corner arc
+            return ((x - cx) * (x - cx) + (py - cy) * (py - cy)).sqrt() - r_bot;
+        }
+        if py <= body_h {
+            // Strictly inside opaque notch body: nearest exterior boundary is concave shoulder
+            // above scy, vertical left wall below scy, or bottom edge.
+            let d_bottom = body_h - py;
+            let d_left = if py < scy {
+                let dx = x - scx;
+                let dy = py - scy;
+                ((dx * dx + dy * dy).sqrt() - shoulder_r).max(0.0)
+            } else {
+                x - left
+            };
+            return -d_bottom.min(d_left);
+        }
+        // Directly below straight bottom edge
+        return py - body_h;
+    }
+
+    // Outside left notch wall (x < left, py >= bezel_h)
+    // Concave shoulder zone: tangent to top bezel at (sh_l, bezel_h) and vertical wall at (left, bezel_h + shoulder_r)
+    if x >= sh_l && py <= scy {
+        let dx = x - scx;
+        let dy = py - scy;
         let dist = (dx * dx + dy * dy).sqrt();
-        return (dist - shoulder_r + 0.5).clamp(0.0, 1.0);
+        // Inside fillet when dist >= shoulder_r (sd < 0); in glow cutout when dist < shoulder_r (sd > 0)
+        return shoulder_r - dist;
     }
-    // Right concave shoulder (mirrored)
-    if px > right {
-        if py >= bezel_h + shoulder_r {
-            return 0.0;
+
+    // Below shoulder cutout: distance to vertical left wall or bottom-left convex corner
+    if x >= sh_l && py > scy {
+        let cy = body_h - r_bot;
+        if py <= cy {
+            return left - x;
         }
-        let dx = px - w;
-        let dy = py - (bezel_h + shoulder_r);
-        let dist = (dx * dx + dy * dy).sqrt();
-        return (dist - shoulder_r + 0.5).clamp(0.0, 1.0);
+        let cx = left + r_bot;
+        return ((x - cx) * (x - cx) + (py - cy) * (py - cy)).sqrt() - r_bot;
     }
-    // Inside main notch body; apply rounded bottom corners
-    let r = bot_r.min((right - left) * 0.5).min((h - bezel_h).max(0.0)).max(0.0);
-    if py > h - r {
-        if px < left + r {
-            let dx = px - (left + r);
-            let dy = py - (h - r);
-            let dist = (dx * dx + dy * dy).sqrt();
-            return (r - dist + 0.5).clamp(0.0, 1.0);
-        }
-        if px > right - r {
-            let dx = px - (right - r);
-            let dy = py - (h - r);
-            let dist = (dx * dx + dy * dy).sqrt();
-            return (r - dist + 0.5).clamp(0.0, 1.0);
-        }
-    }
-    1.0
+
+    // Far left of shoulder (x < sh_l, py >= bezel_h): radial distance from shoulder tip (sh_l, bezel_h)
+    // so notch's stronger glow tapers smoothly into the top border glow with zero hard seam.
+    let dx = sh_l - x;
+    let dy = py - bezel_h;
+    (dx * dx + dy * dy).sqrt()
 }
 
-fn hit_inside_notch_body(cx: f32, cy: f32, w: f32, h: f32, scale: f32) -> bool {
-    let left = SHOULDER_R * scale;
+fn hit_inside_notch_body(cx: f32, cy: f32, w: f32, body_h: f32, scale: f32) -> bool {
+    let left = (GLOW_PAD + SHOULDER_R) * scale;
     let right = w - left;
     let bezel_h = BEZEL_W * scale;
-    cx >= left && cx <= right && cy >= bezel_h && cy <= h
+    cx >= left && cx <= right && cy >= bezel_h && cy <= body_h
 }
 
 fn rrect_path(x: f32, y: f32, w: f32, h: f32, r: f32) -> Option<tiny_skia::Path> {
@@ -708,28 +811,28 @@ fn ensure_surface(ctx: &mut PillCtx, w: i32, h: i32) {
 
 fn render_notch(ctx: &mut PillCtx) -> Option<Pixmap> {
     let w = ctx.win_w.max(120) as u32;
-    let h = ctx.win_h.max(24) as u32;
+    let h = ctx.win_h.max(40) as u32;
     let s = ctx.scale;
     let mut pm = Pixmap::new(w, h)?;
     pm.fill(color(NOTCH_BG));
 
     ctx.hits.clear();
     let wf = w as f32;
-    let hf = h as f32;
-    let bx = SHOULDER_R * s;
+    let bx = (GLOW_PAD + SHOULDER_R) * s;
     let body_w = (wf - bx * 2.0).max(100.0 * s);
     let bezel_h = BEZEL_W * s;
     let bar_h = NOTCH_H * s;
-    let panel_h = (hf - bar_h).max(0.0);
-    let cy = bezel_h + (bar_h - bezel_h) * 0.5;
-    let mix = smoothstep(ctx.pause_mix); // 0 = Working (#E4DBD2), 1 = Paused (#8a8d91)
+    let body_h = ctx.body_h;
+    let panel_h = (body_h - bar_h).max(0.0);
+    let cy = 24.0 * s; // vertically centered on visible face [6px, 42px]
+    let mix = smoothstep(ctx.pause_mix); // 0 = Active, 1 = Paused
 
-    // Status dot: #E4DBD2 when Working, #8a8d91 when Paused
+    // Status dot: #E4DBD2 when Active, #8a8d91 when Paused
     let dot_col = lerp_col(ACTIVE_DOT, PAUSED_GREY, mix);
     let dot_r = 4.0 * s;
     fill_rrect(
         &mut pm,
-        bx + 16.0 * s,
+        bx + 15.0 * s,
         cy - dot_r,
         dot_r * 2.0,
         dot_r * 2.0,
@@ -737,27 +840,42 @@ fn render_notch(ctx: &mut PillCtx) -> Option<Pixmap> {
         dot_col,
     );
 
-    // Status label: Working / Paused
-    let paused = ctx.state.sharing_paused.load(Ordering::SeqCst);
-    let status_txt = if paused { "Paused" } else { "Working" };
-    let text_col = lerp_col(TEXT_PRIMARY, PAUSED_GREY, mix);
+    // Reference typography (13px): bold #ffffff name + regular #ababab status
+    let font_px = 13.0 * s;
+    let base_y = cy + 4.5 * s;
+    let name_x = bx + 31.0 * s;
     draw_text(
         &mut pm,
         &ctx.fonts,
         &mut ctx.glyph_cache,
-        2,
-        12.5 * s,
-        bx + 32.0 * s,
-        cy + 4.3 * s,
+        2, // Inter-Bold (semibold/bold name)
+        font_px,
+        name_x,
+        base_y,
+        "Muse",
+        TEXT_PRIMARY,
+    );
+    let name_w = measure_text(&ctx.fonts, &mut ctx.glyph_cache, 2, font_px, "Muse");
+    let paused = ctx.state.sharing_paused.load(Ordering::SeqCst);
+    let status_txt = if paused { "Paused" } else { "Working" };
+    let status_col = lerp_col(STATUS_ACTIVE_TEXT, PAUSED_GREY, mix);
+    draw_text(
+        &mut pm,
+        &ctx.fonts,
+        &mut ctx.glyph_cache,
+        1, // Inter regular (400)
+        font_px,
+        name_x + name_w + 6.5 * s,
+        base_y,
         status_txt,
-        text_col,
+        status_col,
     );
 
     // Right controls (inside 300px notch body): Pause/Resume, Stop, Chevron
     let btn_d = 26.0 * s;
     let btn_y = cy - btn_d * 0.5;
-    let pause_x = bx + body_w - 96.0 * s;
-    let stop_x = bx + body_w - 64.0 * s;
+    let pause_x = bx + body_w - 94.0 * s;
+    let stop_x = bx + body_w - 62.0 * s;
     let chev_x = bx + body_w - 22.0 * s;
 
     // One-click Pause / Resume button
@@ -851,8 +969,8 @@ fn render_notch(ctx: &mut PillCtx) -> Option<Pixmap> {
 
     // Expandable dashboard row (same behavior as previous pill)
     if panel_h > 14.0 * s {
-        fill_rect(&mut pm, bx + 12.0 * s, bar_h, body_w - 24.0 * s, 1.0, ROW_DIVIDER);
-        let pad = 12.0 * s;
+        fill_rect(&mut pm, bx + 14.0 * s, bar_h, body_w - 28.0 * s, 1.0, ROW_DIVIDER);
+        let pad = 14.0 * s;
         let gap = 8.0 * s;
         let bw = (body_w - pad * 2.0 - gap) * 0.5;
         let bh = 34.0 * s;
@@ -872,7 +990,7 @@ fn render_notch(ctx: &mut PillCtx) -> Option<Pixmap> {
             by,
             bw,
             bh,
-            9.0 * s,
+            10.0 * s,
             if paused { "Resume" } else { "Pause" },
             12.0 * s,
             if paused { ACTIVE_DOT } else { SECONDARY },
@@ -882,7 +1000,7 @@ fn render_notch(ctx: &mut PillCtx) -> Option<Pixmap> {
             paused || sharing_on,
         );
         if !paused && sharing_on {
-            stroke_rrect(&mut pm, bx + pad, by, bw, bh, 9.0 * s, 1.0, SECONDARY_BORDER);
+            stroke_rrect(&mut pm, bx + pad, by, bw, bh, 10.0 * s, 1.0, SECONDARY_BORDER);
         }
 
         let bx2 = bx + pad + bw + gap;
@@ -899,7 +1017,7 @@ fn render_notch(ctx: &mut PillCtx) -> Option<Pixmap> {
             by,
             bw,
             bh,
-            9.0 * s,
+            10.0 * s,
             "Open dashboard",
             12.0 * s,
             SECONDARY,
@@ -908,7 +1026,7 @@ fn render_notch(ctx: &mut PillCtx) -> Option<Pixmap> {
             TEXT_PRIMARY,
             true,
         );
-        stroke_rrect(&mut pm, bx2, by, bw, bh, 9.0 * s, 1.0, SECONDARY_BORDER);
+        stroke_rrect(&mut pm, bx2, by, bw, bh, 10.0 * s, 1.0, SECONDARY_BORDER);
     }
 
     Some(pm)
@@ -922,11 +1040,18 @@ fn push_layered(hwnd: HWND, ctx: &mut PillCtx, pm: &Pixmap) {
         return;
     }
     let show_eased = morph_ease(ctx.show_t);
+    let pause_eased = smoothstep(ctx.pause_mix);
+    let breath_mul = breath_factor(ctx.breath_t, pause_eased);
+    let gr = ACTIVE_GLOW_RGB.0 * (1.0 - pause_eased) + PAUSED_GLOW_RGB.0 * pause_eased;
+    let gg = ACTIVE_GLOW_RGB.1 * (1.0 - pause_eased) + PAUSED_GLOW_RGB.1 * pause_eased;
+    let gb = ACTIVE_GLOW_RGB.2 * (1.0 - pause_eased) + PAUSED_GLOW_RGB.2 * pause_eased;
+
     let bezel_h = BEZEL_W * ctx.scale;
     let shoulder_r = SHOULDER_R * ctx.scale;
     let bot_r = BOT_R * ctx.scale;
+    let glow_pad = GLOW_PAD * ctx.scale;
     let wf = w as f32;
-    let hf = h as f32;
+    let body_h = ctx.body_h;
 
     let src = pm.data();
     let dst = unsafe { std::slice::from_raw_parts_mut(ctx.bits, (w * h) as usize) };
@@ -935,21 +1060,49 @@ fn push_layered(hwnd: HWND, ctx: &mut PillCtx, pm: &Pixmap) {
         let row = (y * w) as usize;
         for x in 0..w {
             let px = x as f32 + 0.5;
-            let cov = notch_mask_cov(px, py, wf, hf, bezel_h, shoulder_r, bot_r) * show_eased;
-            if cov <= 0.001 {
+            let sd = notch_silhouette_sd(px, py, wf, body_h, bezel_h, shoulder_r, bot_r, glow_pad);
+
+            // Opaque notch/shoulder/bezel coverage
+            let notch_cov = (0.5 - sd).clamp(0.0, 1.0) * show_eased;
+
+            // Continuous glow wrapping shoulders, sides, bottom corners, bottom edge
+            let glow_a = if sd > -0.5 {
+                let d_logical = sd.max(0.0) / ctx.scale;
+                let ga = active_glow_alpha(d_logical) * (1.0 - pause_eased)
+                    + paused_glow_alpha(d_logical) * pause_eased;
+                ga * breath_mul * show_eased
+            } else {
+                0.0
+            };
+
+            if notch_cov <= 0.001 && glow_a <= 0.001 {
                 dst[row + x as usize] = 0;
                 continue;
             }
+
+            // Porter-Duff source-over: opaque notch (#0b0b0c + controls) over soft glow
             let i = (row + x as usize) * 4;
-            let r = (src[i] as f32 * cov).round().clamp(0.0, 255.0) as u32;
-            let g = (src[i + 1] as f32 * cov).round().clamp(0.0, 255.0) as u32;
-            let b = (src[i + 2] as f32 * cov).round().clamp(0.0, 255.0) as u32;
-            let a = (src[i + 3] as f32 * cov).round().clamp(0.0, 255.0) as u32;
-            dst[row + x as usize] = (a << 24) | (r << 16) | (g << 8) | b;
+            let nr = src[i] as f32 / 255.0;
+            let ng = src[i + 1] as f32 / 255.0;
+            let nb = src[i + 2] as f32 / 255.0;
+            let na = src[i + 3] as f32 / 255.0;
+
+            let a_n = na * notch_cov;
+            let inv_n = 1.0 - a_n;
+            let out_a = (a_n + glow_a * inv_n).clamp(0.0, 1.0);
+            let out_r = (nr * notch_cov + gr * glow_a * inv_n).clamp(0.0, 1.0);
+            let out_g = (ng * notch_cov + gg * glow_a * inv_n).clamp(0.0, 1.0);
+            let out_b = (nb * notch_cov + gb * glow_a * inv_n).clamp(0.0, 1.0);
+
+            let ai = (out_a * 255.0).round() as u32;
+            let ri = (out_r * 255.0).round() as u32;
+            let gi = (out_g * 255.0).round() as u32;
+            let bi = (out_b * 255.0).round() as u32;
+            dst[row + x as usize] = (ai << 24) | (ri << 16) | (gi << 8) | bi;
         }
     }
 
-    let slide_y = -((1.0 - show_eased) * hf).round() as i32;
+    let slide_y = -((1.0 - show_eased) * body_h).round() as i32;
     ctx.pos_y = slide_y;
 
     let size = SIZE { cx: w, cy: h };
@@ -994,16 +1147,17 @@ fn find_hit(hits: &[HitRect], x: f32, y: f32) -> Option<HitId> {
     None
 }
 
-fn target_dims(ctx: &PillCtx) -> (i32, i32) {
+fn target_dims(ctx: &PillCtx) -> (i32, i32, f32) {
     let s = ctx.scale;
+    let body_h = (NOTCH_H + PANEL_EXTRA_H * ctx.expand_anim.pos.clamp(0.0, 1.05)) * s;
+    let body_h = body_h.max(NOTCH_H * s);
     let w = (WIN_BASE_W * s).round() as i32;
-    let h = ((NOTCH_H + PANEL_EXTRA_H * ctx.expand_anim.pos.clamp(0.0, 1.05)) * s).round() as i32;
-    (w, h.max((NOTCH_H * s).round() as i32))
+    let h = (body_h + GLOW_PAD * s).round() as i32;
+    (w, h, body_h)
 }
 
 fn sync_pill(hwnd: HWND) {
     let mut show_now = false;
-    let mut want_timer = false;
     if let Some(m) = PILL_STATE.get() {
         if let Ok(mut g) = m.lock() {
             if let Some(ctx) = g.as_mut() {
@@ -1013,9 +1167,10 @@ fn sync_pill(hwnd: HWND) {
                 let paused = ctx.state.sharing_paused.load(Ordering::SeqCst);
                 let target_mix = if paused { 1.0 } else { 0.0 };
                 let (sw, _sh) = screen_size();
-                let (w, h) = target_dims(ctx);
+                let (w, h, body_h) = target_dims(ctx);
                 ctx.win_w = w;
                 ctx.win_h = h;
+                ctx.body_h = body_h;
                 ctx.pos_x = notch_pos_x(sw, w, ctx.scale, ctx.notch_x_ratio);
 
                 if active {
@@ -1025,29 +1180,25 @@ fn sync_pill(hwnd: HWND) {
                         ctx.visible = true;
                         ctx.show_t = 0.0;
                         ctx.pause_mix = target_mix;
+                        ctx.breath_t = 0.0;
                         repaint_now(hwnd, ctx);
                         show_now = true;
-                        want_timer = true;
                     } else {
                         repaint_now(hwnd, ctx);
-                        want_timer = (target_mix - ctx.pause_mix).abs() > 0.001
-                            || (ctx.show_target - ctx.show_t).abs() > 0.001
-                            || !ctx.expand_anim.is_settled();
                     }
+                    let want = desired_timer_ms(ctx);
+                    set_timer_ms(hwnd, ctx, want);
                 } else if ctx.visible {
                     ctx.show_target = 0.0;
                     ctx.expanded = false;
-                    ctx.expand_anim.set_target(0.0, PANEL_CLOSE_OMEGA, PANEL_CLOSE_ZETA);
+                    ctx.expand_anim
+                        .set_target(0.0, PANEL_CLOSE_OMEGA, PANEL_CLOSE_ZETA);
                     ctx.last_tick = Instant::now();
-                    want_timer = true;
+                    set_timer_ms(hwnd, ctx, ANIM_TICK_MS);
                 } else {
                     ctx.show_t = 0.0;
                     ctx.show_target = 0.0;
                     stop_timer(hwnd, ctx);
-                }
-
-                if want_timer {
-                    ensure_timer(hwnd, ctx);
                 }
             }
         }
@@ -1080,12 +1231,12 @@ fn handle_click(hwnd: HWND, ctx: &mut PillCtx, id: HitId) {
                 ctx.expand_anim
                     .set_target(0.0, PANEL_CLOSE_OMEGA, PANEL_CLOSE_ZETA);
             }
-            ensure_timer(hwnd, ctx);
+            set_timer_ms(hwnd, ctx, ANIM_TICK_MS);
         }
         HitId::PauseBtn | HitId::PanelPause => {
             let paused = ctx.state.sharing_paused.load(Ordering::SeqCst);
             if ctx.state.perm("screen_sharing") || ctx.state.perm("screen_control") || paused {
-                ensure_timer(hwnd, ctx);
+                set_timer_ms(hwnd, ctx, ANIM_TICK_MS);
                 ctx.state.set_sharing_paused(!paused, "top notch");
             }
         }
@@ -1132,13 +1283,8 @@ unsafe extern "system" fn pill_wndproc(
                         if GetWindowRect(hwnd, &mut wr) != 0 {
                             let cx = (sx - wr.left) as f32;
                             let cy = (sy - wr.top) as f32;
-                            if hit_inside_notch_body(
-                                cx,
-                                cy,
-                                ctx.win_w as f32,
-                                ctx.win_h as f32,
-                                ctx.scale,
-                            ) {
+                            if hit_inside_notch_body(cx, cy, ctx.win_w as f32, ctx.body_h, ctx.scale)
+                            {
                                 return HTCLIENT as LRESULT;
                             }
                             return HTTRANSPARENT as LRESULT;
@@ -1175,11 +1321,10 @@ unsafe extern "system" fn pill_wndproc(
                             let dt = now
                                 .duration_since(ctx.last_tick)
                                 .as_secs_f32()
-                                .clamp(0.001, 0.05);
+                                .clamp(0.001, 0.08);
                             ctx.last_tick = now;
 
                             let mut dirty = false;
-                            let mut active = false;
 
                             // Show/hide morph (0.52s cubic-bezier(.22, 1, .36, 1))
                             let sdiff = ctx.show_target - ctx.show_t;
@@ -1191,9 +1336,6 @@ unsafe extern "system" fn pill_wndproc(
                                     (ctx.show_t - step).max(ctx.show_target)
                                 };
                                 dirty = true;
-                                if (ctx.show_target - ctx.show_t).abs() > 0.001 {
-                                    active = true;
-                                }
                             } else {
                                 ctx.show_t = ctx.show_target;
                             }
@@ -1213,11 +1355,14 @@ unsafe extern "system" fn pill_wndproc(
                                     (ctx.pause_mix - step).max(target_mix)
                                 };
                                 dirty = true;
-                                if (target_mix - ctx.pause_mix).abs() > 0.001 {
-                                    active = true;
-                                }
                             } else {
                                 ctx.pause_mix = target_mix;
+                            }
+
+                            // Active breathing (same period/depth as border.rs)
+                            if ctx.show_target > 0.5 && ctx.pause_mix < 0.999 {
+                                ctx.breath_t = (ctx.breath_t + dt) % BREATH_PERIOD_SECS;
+                                dirty = true;
                             }
 
                             // Hover / press springs
@@ -1225,25 +1370,20 @@ unsafe extern "system" fn pill_wndproc(
                                 if !a.is_settled() {
                                     a.step(dt);
                                     dirty = true;
-                                    if !a.is_settled() {
-                                        active = true;
-                                    }
                                 }
                             }
 
                             // Expand/collapse dashboard row spring
                             if !ctx.expand_anim.is_settled() {
                                 ctx.expand_anim.step(dt);
-                                let (w, h) = target_dims(ctx);
+                                let (w, h, body_h) = target_dims(ctx);
                                 ctx.win_w = w;
                                 ctx.win_h = h;
+                                ctx.body_h = body_h;
                                 let (sw, _sh) = screen_size();
                                 let (min_x, max_x) = notch_x_bounds(sw, w, ctx.scale);
                                 ctx.pos_x = ctx.pos_x.clamp(min_x, max_x);
                                 dirty = true;
-                                if !ctx.expand_anim.is_settled() {
-                                    active = true;
-                                }
                             }
 
                             if dirty {
@@ -1255,8 +1395,9 @@ unsafe extern "system" fn pill_wndproc(
                                 ctx.show_t = 0.0;
                                 stop_timer(hwnd, ctx);
                                 hide_now = true;
-                            } else if !active {
-                                stop_timer(hwnd, ctx);
+                            } else {
+                                let want = desired_timer_ms(ctx);
+                                set_timer_ms(hwnd, ctx, want);
                             }
                         }
                     }
@@ -1405,7 +1546,7 @@ pub fn create_pill_window(state: Arc<AppState>) -> HWND {
 
     let (sw, _sh) = screen_size();
     let init_w = WIN_BASE_W as i32;
-    let init_h = NOTCH_H as i32;
+    let init_h = (NOTCH_H + GLOW_PAD) as i32;
     let init_x = notch_pos_x(sw, init_w, 1.0, saved_ratio);
 
     let _ = PILL_STATE.set(std::sync::Mutex::new(Some(PillCtx {
@@ -1419,6 +1560,7 @@ pub fn create_pill_window(state: Arc<AppState>) -> HWND {
         scale: 1.0,
         win_w: init_w,
         win_h: init_h,
+        body_h: NOTCH_H,
         pos_x: init_x,
         pos_y: 0,
         notch_x_ratio: saved_ratio,
@@ -1428,11 +1570,12 @@ pub fn create_pill_window(state: Arc<AppState>) -> HWND {
         show_t: 0.0,
         show_target: 0.0,
         pause_mix: if paused { 1.0 } else { 0.0 },
+        breath_t: 0.0,
         drag_active: false,
         drag_moved: false,
         drag_start_pt_x: 0,
         drag_start_win_x: init_x,
-        timer_active: false,
+        timer_ms: 0,
         last_tick: Instant::now(),
         hdc_mem: std::ptr::null_mut(),
         hbm: std::ptr::null_mut(),
@@ -1483,9 +1626,10 @@ pub fn create_pill_window(state: Arc<AppState>) -> HWND {
                 if let Ok(mut g) = m.lock() {
                     if let Some(ctx) = g.as_mut() {
                         ctx.scale = scale;
-                        let (w, h) = target_dims(ctx);
+                        let (w, h, body_h) = target_dims(ctx);
                         ctx.win_w = w;
                         ctx.win_h = h;
+                        ctx.body_h = body_h;
                         ctx.pos_x = notch_pos_x(sw, w, ctx.scale, ctx.notch_x_ratio);
                     }
                 }
@@ -1502,44 +1646,59 @@ mod tests {
     use super::*;
 
     #[test]
-    fn notch_mask_shoulders_and_bottom_corners() {
-        let w = 328.0;
-        let h = 42.0;
-        // Top bezel strip is opaque across full width including shoulders
-        assert_eq!(notch_mask_cov(2.0, 2.0, w, h, 6.0, 14.0, 14.0), 1.0);
-        assert_eq!(notch_mask_cov(164.0, 3.0, w, h, 6.0, 14.0, 14.0), 1.0);
-        // Inside main notch body is opaque
-        assert_eq!(notch_mask_cov(164.0, 24.0, w, h, 6.0, 14.0, 14.0), 1.0);
-        // Left shoulder concave cutout below y=6 near x=0 is transparent
-        assert_eq!(notch_mask_cov(2.0, 18.0, w, h, 6.0, 14.0, 14.0), 0.0);
-        // Below shoulder zone outside notch body is transparent (click-through)
-        assert_eq!(notch_mask_cov(4.0, 30.0, w, h, 6.0, 14.0, 14.0), 0.0);
-        assert_eq!(notch_mask_cov(324.0, 30.0, w, h, 6.0, 14.0, 14.0), 0.0);
-        // Left fillet corner material right next to (14, 6) is opaque
-        assert_eq!(notch_mask_cov(13.0, 7.0, w, h, 6.0, 14.0, 14.0), 1.0);
-        // Outside rounded bottom-left corner (14, 42) is transparent
-        assert_eq!(notch_mask_cov(14.5, 41.5, w, h, 6.0, 14.0, 14.0), 0.0);
+    fn notch_silhouette_shoulders_and_bottom_corners() {
+        // scale 1.0: glow_pad=28, shoulder_r=17, bot_r=18, w=390, body_h=42, bezel_h=6
+        let w = 390.0;
+        let body_h = 42.0;
+        // Inside opaque notch body
+        assert!(notch_silhouette_sd(195.0, 24.0, w, body_h, 6.0, 17.0, 18.0, 28.0) < 0.0);
+        // Directly below bottom edge is positive (glow zone)
+        let d_bot = notch_silhouette_sd(195.0, 44.0, w, body_h, 6.0, 17.0, 18.0, 28.0);
+        assert!((d_bot - 2.0).abs() < 1e-3, "got {d_bot}");
+        // Left of straight notch wall (x=42, y=23.5; wall at 45, scy=23, corner cy=24) -> d=3px
+        let d_left = notch_silhouette_sd(42.0, 23.5, w, body_h, 6.0, 17.0, 18.0, 28.0);
+        assert!((d_left - 3.0).abs() < 1e-3, "got {d_left}");
+        // Right of straight notch wall mirrored (x=348, y=23.5; wall at 345) -> d=3px
+        let d_right = notch_silhouette_sd(348.0, 23.5, w, body_h, 6.0, 17.0, 18.0, 28.0);
+        assert!((d_right - 3.0).abs() < 1e-3, "got {d_right}");
+        // Outside bottom-left rounded corner (x=42, y=30; cy=24) -> diagonal distance > 3px
+        assert!(notch_silhouette_sd(42.0, 30.0, w, body_h, 6.0, 17.0, 18.0, 28.0) > 3.0);
+        // Inside concave shoulder fillet material near (44, 7) is negative (opaque)
+        assert!(notch_silhouette_sd(44.0, 7.0, w, body_h, 6.0, 17.0, 18.0, 28.0) < 0.0);
+        // Outside rounded bottom-left corner (45, 42) is positive (glow zone)
+        assert!(notch_silhouette_sd(46.0, 41.0, w, body_h, 6.0, 17.0, 18.0, 28.0) > 0.0);
+    }
+
+    #[test]
+    fn notch_glow_stronger_than_border_and_paused_dimmer() {
+        // Peak 0.62 > border peak 0.49
+        assert!(active_glow_alpha(0.0) > 0.49);
+        assert_eq!(active_glow_alpha(26.0), 0.0);
+        assert!((paused_glow_alpha(0.0) - active_glow_alpha(0.0) * 0.35).abs() < 1e-4);
+        assert_eq!(paused_glow_alpha(13.0), 0.0);
     }
 
     #[test]
     fn notch_position_ratio_roundtrip_and_clamp() {
-        // scale 1.0: inset = 14 - 6 = 8 -> min=-8, max=1518
-        assert_eq!(notch_pos_x(1920, 410, 1.0, 0.0), -8);
-        assert_eq!(notch_pos_x(1920, 410, 1.0, 0.5), 755);
-        assert_eq!(notch_pos_x(1920, 410, 1.0, 1.0), 1518);
-        assert_eq!(notch_pos_x(1920, 410, 1.0, -2.0), -8);
-        assert_eq!(notch_pos_x(1920, 410, 1.0, 3.0), 1518);
-        let r = notch_ratio_from_x(1920, 410, 1.0, 755);
+        // scale 1.0: inset = 28 + 17 - 6 = 39 -> min=-39, max=1920-390+39=1569
+        assert_eq!(notch_pos_x(1920, 390, 1.0, 0.0), -39);
+        assert_eq!(notch_pos_x(1920, 390, 1.0, 0.5), 765);
+        assert_eq!(notch_pos_x(1920, 390, 1.0, 1.0), 1569);
+        assert_eq!(notch_pos_x(1920, 390, 1.0, -2.0), -39);
+        assert_eq!(notch_pos_x(1920, 390, 1.0, 3.0), 1569);
+        let r = notch_ratio_from_x(1920, 390, 1.0, 765);
         assert!((r - 0.5).abs() < 1e-3);
     }
 
     #[test]
-    fn notch_hit_body_excludes_shoulders() {
-        // scale 1.0: left=14, right=314, bezel=6, h=42
-        assert!(!hit_inside_notch_body(5.0, 20.0, 328.0, 42.0, 1.0));
-        assert!(!hit_inside_notch_body(320.0, 20.0, 328.0, 42.0, 1.0));
-        assert!(!hit_inside_notch_body(100.0, 2.0, 328.0, 42.0, 1.0));
-        assert!(hit_inside_notch_body(164.0, 24.0, 328.0, 42.0, 1.0));
+    fn notch_hit_body_excludes_glow_and_shoulders() {
+        // scale 1.0: body x in [45, 345], y in [6, 42]
+        assert!(!hit_inside_notch_body(10.0, 24.0, 390.0, 42.0, 1.0));
+        assert!(!hit_inside_notch_body(38.0, 24.0, 390.0, 42.0, 1.0));
+        assert!(!hit_inside_notch_body(350.0, 24.0, 390.0, 42.0, 1.0));
+        assert!(!hit_inside_notch_body(195.0, 50.0, 390.0, 42.0, 1.0));
+        assert!(!hit_inside_notch_body(195.0, 2.0, 390.0, 42.0, 1.0));
+        assert!(hit_inside_notch_body(195.0, 24.0, 390.0, 42.0, 1.0));
     }
 
     #[test]
