@@ -87,6 +87,9 @@ pub struct Config {
     pub autostart_bridge: bool,
     #[serde(default = "default_true")]
     pub check_updates: bool,
+    /// Saved horizontal position ratio (0.0 = left, 0.5 = center, 1.0 = right) for the top notch.
+    #[serde(default = "default_notch_x")]
+    pub notch_x: f32,
     /// Preserve any unknown non-legacy keys from Python config without error.
     #[serde(flatten)]
     pub extra: HashMap<String, Value>,
@@ -94,6 +97,10 @@ pub struct Config {
 
 fn default_true() -> bool {
     true
+}
+
+fn default_notch_x() -> f32 {
+    0.5
 }
 
 fn default_port() -> u16 {
@@ -164,6 +171,7 @@ impl Default for Config {
             permissions: Permissions::default(),
             autostart_bridge: false,
             check_updates: true,
+            notch_x: default_notch_x(),
             extra: HashMap::new(),
         }
     }
