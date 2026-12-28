@@ -346,12 +346,28 @@ pub fn stop_server(state: &AppState) {
 }
 
 pub fn start_capture_thread(state: Arc<AppState>) {
+    let sleep_or_wake = |st: &AppState, dur: Duration| -> bool {
+        if dur.is_zero() {
+            return false;
+        }
+        let (lock, cvar) = &st.capture_wake;
+        if let Ok(guard) = lock.lock() {
+            let (mut g, _) = cvar.wait_timeout_while(guard, dur, |w| !*w).unwrap();
+            let woke = *g;
+            *g = false;
+            return woke;
+        }
+        thread::sleep(dur);
+        false
+    };
+
     thread::spawn(move || {
         let mut frames = 0u32;
         let mut window_start = Instant::now();
         let mut was_active = false;
         let mut last_cfg: Option<(u32, u8)> = None;
         let mut last_gdi_hash: Option<(u64, u32, u8)> = None;
+        let mut force_next = false;
         while !state.quitting.load(Ordering::SeqCst) {
             let sharing = state.perm("screen_sharing");
             let paused = state.sharing_paused.load(Ordering::SeqCst);
@@ -365,7 +381,7 @@ pub fn start_capture_thread(state: Arc<AppState>) {
                 }
                 frames = 0;
                 window_start = Instant::now();
-                thread::sleep(Duration::from_millis(200));
+                let _ = sleep_or_wake(&state, Duration::from_millis(200));
                 continue;
             }
             if !was_active {
@@ -380,6 +396,14 @@ pub fn start_capture_thread(state: Arc<AppState>) {
                     mw, q, fps
                 ));
             }
+            // Consume any wake signal raised by screen.frame() so we force a fresh capture immediately.
+            let pending_wake = {
+                let (lock, _) = &state.capture_wake;
+                lock.lock().map(|mut g| std::mem::replace(&mut *g, false)).unwrap_or(false)
+            };
+            let wake_now = force_next || pending_wake;
+            force_next = false;
+
             let t0 = Instant::now();
             let mw = state.frame_width.load(Ordering::Relaxed);
             let q = state.frame_quality.load(Ordering::Relaxed) as u8;
@@ -387,14 +411,14 @@ pub fn start_capture_thread(state: Arc<AppState>) {
             // Adaptive idle FPS: if no agent polled screen.frame / /stream for >=2s, drop to 2 fps!
             let now_ms = state.start_instant.elapsed().as_millis() as u64;
             let last_poll = state.last_frame_poll_ms.load(Ordering::Acquire);
-            let is_idle = last_poll == 0 || now_ms.saturating_sub(last_poll) >= 2000;
+            let is_idle = !wake_now && (last_poll == 0 || now_ms.saturating_sub(last_poll) >= 2000);
             let target_fps = if is_idle { configured_fps.min(2) } else { configured_fps };
             let frame_interval_ms = (1000 / target_fps).clamp(16, 500);
-            let has_frame = state.latest_frame.lock().unwrap().frame.is_some();
-            let force_encode = !has_frame || last_cfg != Some((mw, q));
-            let acquire_timeout_ms = if is_idle { 50 } else { frame_interval_ms };
+            let has_frame = { state.latest_frame.lock().unwrap().frame.is_some() };
+            let force_encode = wake_now || !has_frame || last_cfg != Some((mw, q));
+            let acquire_timeout_ms = if wake_now { 25 } else if is_idle { 50 } else { frame_interval_ms };
 
-            // Event-driven DXGI path: blocks efficiently with ~0% idle CPU when static!
+            // Single-owner DXGI capture loop: blocks efficiently when idle (~3% CPU on active desktop).
             match crate::dxgi::capture_stream_tick(mw, q, acquire_timeout_ms, force_encode) {
                 crate::dxgi::StreamTick::Frame {
                     jpeg,
@@ -411,18 +435,21 @@ pub fn start_capture_thread(state: Arc<AppState>) {
                     }
                     last_cfg = Some((mw, q));
                     last_gdi_hash = None;
-                    let mut slot = state.latest_frame.lock().unwrap();
-                    let seq = slot.next_seq;
-                    slot.next_seq += 1;
-                    slot.frame = Some(CapturedFrame {
-                        data: Arc::new(jpeg),
-                        format: "jpeg",
-                        width,
-                        height,
-                        captured_at: Instant::now(),
-                        seq,
-                        capture_path: path,
-                    });
+                    // CRITICAL: drop latest_frame MutexGuard immediately before sleeping!
+                    {
+                        let mut slot = state.latest_frame.lock().unwrap();
+                        let seq = slot.next_seq;
+                        slot.next_seq += 1;
+                        slot.frame = Some(CapturedFrame {
+                            data: Arc::new(jpeg),
+                            format: "jpeg",
+                            width,
+                            height,
+                            captured_at: Instant::now(),
+                            seq,
+                            capture_path: path,
+                        });
+                    }
                     state.frame_cond.notify_all();
                     frames += 1;
                     let el = window_start.elapsed().as_secs_f64();
@@ -435,16 +462,15 @@ pub fn start_capture_thread(state: Arc<AppState>) {
                     }
                     let target = Duration::from_millis(frame_interval_ms as u64);
                     let elapsed = t0.elapsed();
-                    if elapsed < target {
-                        thread::sleep(target - elapsed);
+                    if elapsed < target && sleep_or_wake(&state, target - elapsed) {
+                        force_next = true;
                     }
                 }
                 crate::dxgi::StreamTick::Unchanged => {
-                    // Screen static — skip resize+encode completely (~0% CPU)!
                     let target = Duration::from_millis(frame_interval_ms as u64);
                     let elapsed = t0.elapsed();
-                    if elapsed < target {
-                        thread::sleep(target - elapsed);
+                    if elapsed < target && sleep_or_wake(&state, target - elapsed) {
+                        force_next = true;
                     }
                 }
                 crate::dxgi::StreamTick::Fallback => {
@@ -460,12 +486,12 @@ pub fn start_capture_thread(state: Arc<AppState>) {
                             }
                             let hash = win32::frame_hash(&bgra);
                             let cur_key = (hash, mw, q);
-                            let has_fr = state.latest_frame.lock().unwrap().frame.is_some();
-                            if last_gdi_hash == Some(cur_key) && has_fr {
+                            let has_fr = { state.latest_frame.lock().unwrap().frame.is_some() };
+                            if !wake_now && last_gdi_hash == Some(cur_key) && has_fr {
                                 let target = Duration::from_millis(frame_interval_ms as u64);
                                 let elapsed = t0.elapsed();
-                                if elapsed < target {
-                                    thread::sleep(target - elapsed);
+                                if elapsed < target && sleep_or_wake(&state, target - elapsed) {
+                                    force_next = true;
                                 }
                                 continue;
                             }
@@ -480,18 +506,20 @@ pub fn start_capture_thread(state: Arc<AppState>) {
                                     }
                                     last_gdi_hash = Some(cur_key);
                                     last_cfg = Some((mw, q));
-                                    let mut slot = state.latest_frame.lock().unwrap();
-                                    let seq = slot.next_seq;
-                                    slot.next_seq += 1;
-                                    slot.frame = Some(CapturedFrame {
-                                        data: Arc::new(data),
-                                        format: "jpeg",
-                                        width,
-                                        height,
-                                        captured_at: Instant::now(),
-                                        seq,
-                                        capture_path: "gdi",
-                                    });
+                                    {
+                                        let mut slot = state.latest_frame.lock().unwrap();
+                                        let seq = slot.next_seq;
+                                        slot.next_seq += 1;
+                                        slot.frame = Some(CapturedFrame {
+                                            data: Arc::new(data),
+                                            format: "jpeg",
+                                            width,
+                                            height,
+                                            captured_at: Instant::now(),
+                                            seq,
+                                            capture_path: "gdi",
+                                        });
+                                    }
                                     state.frame_cond.notify_all();
                                     frames += 1;
                                     let el = window_start.elapsed().as_secs_f64();
@@ -506,19 +534,19 @@ pub fn start_capture_thread(state: Arc<AppState>) {
                                 }
                                 Err(e) => {
                                     state.log(format!("Screen sharing encode error: {}", e));
-                                    thread::sleep(Duration::from_millis(500));
+                                    let _ = sleep_or_wake(&state, Duration::from_millis(500));
                                 }
                             }
                         }
                         Err(e) => {
                             state.log(format!("Screen sharing capture error: {}", e));
-                            thread::sleep(Duration::from_millis(500));
+                            let _ = sleep_or_wake(&state, Duration::from_millis(500));
                         }
                     }
                     let target = Duration::from_millis(frame_interval_ms as u64);
                     let elapsed = t0.elapsed();
-                    if elapsed < target {
-                        thread::sleep(target - elapsed);
+                    if elapsed < target && sleep_or_wake(&state, target - elapsed) {
+                        force_next = true;
                     }
                 }
             }

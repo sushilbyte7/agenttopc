@@ -106,6 +106,7 @@ pub struct AppState {
     pub last_frame_poll_ms: AtomicU64,
     pub latest_frame: Mutex<FrameSlot>,
     pub frame_cond: Condvar,
+    pub capture_wake: (Mutex<bool>, Condvar),
     pub auth_limiter: Mutex<AuthRateLimiter>,
     pub logs: Mutex<VecDeque<String>>,
     pub log_version: AtomicU64,
@@ -145,6 +146,7 @@ impl AppState {
                 next_seq: 1,
             }),
             frame_cond: Condvar::new(),
+            capture_wake: (Mutex::new(false), Condvar::new()),
             auth_limiter: Mutex::new(AuthRateLimiter::new()),
             logs: Mutex::new(VecDeque::with_capacity(400)),
             log_version: AtomicU64::new(0),
@@ -324,10 +326,21 @@ impl AppState {
     }
 
     pub fn clear_frame(&self) {
-        let mut slot = self.latest_frame.lock().unwrap();
-        slot.frame = None;
+        {
+            let mut slot = self.latest_frame.lock().unwrap();
+            slot.frame = None;
+        }
         self.stream_fps.store(0, Ordering::Relaxed);
         self.frame_cond.notify_all();
+    }
+
+    /// Wakes the single-owner background capture thread immediately (e.g. on first poll after idle).
+    pub fn wake_capture(&self) {
+        let (lock, cvar) = &self.capture_wake;
+        if let Ok(mut pending) = lock.lock() {
+            *pending = true;
+            cvar.notify_all();
+        }
     }
 
     pub fn regenerate_code(&self) -> String {

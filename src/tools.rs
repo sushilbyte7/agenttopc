@@ -941,38 +941,41 @@ fn call_tool_impl(state: &Arc<AppState>, name: &str, args: &Value) -> Result<Val
                     }));
                 }
             }
-            // First poll after idle (>=2s): capture a fresh frame immediately instead of returning a stale idle frame!
+            // First poll after idle (>=2s): wake the single-owner capture thread via Condvar
+            // and wait for a fresh frame (seq advanced) instead of racing capture_jpeg on two threads!
             if was_idle {
                 let t0 = Instant::now();
-                let (data, fmt, w, h, cap_path) =
-                    win32::capture_screen(cur_w, cur_q, None).map_err(ToolError::Internal)?;
+                let prev_seq = {
+                    let slot = state.latest_frame.lock().unwrap();
+                    slot.frame.as_ref().map(|f| f.seq).unwrap_or(0)
+                };
+                state.wake_capture();
+                let fresh = {
+                    let guard = state.latest_frame.lock().unwrap();
+                    let (guard, _) = state
+                        .frame_cond
+                        .wait_timeout_while(guard, Duration::from_millis(500), |s| {
+                            s.frame.as_ref().map(|f| f.seq).unwrap_or(0) <= prev_seq
+                        })
+                        .unwrap();
+                    guard.frame.clone()
+                };
                 ensure_allowed(state, "screen_sharing")?;
-                let data_arc = Arc::new(data);
-                {
-                    let mut slot = state.latest_frame.lock().unwrap();
-                    let seq = slot.next_seq;
-                    slot.next_seq += 1;
-                    slot.frame = Some(crate::state::CapturedFrame {
-                        data: data_arc.clone(),
-                        format: fmt,
-                        width: w,
-                        height: h,
-                        captured_at: Instant::now(),
-                        seq,
-                        capture_path: cap_path,
-                    });
-                    state.frame_cond.notify_all();
+                if let Some(frame) = fresh {
+                    return Ok(json!({
+                        "format": frame.format,
+                        "width": frame.width,
+                        "height": frame.height,
+                        "ageMs": frame.captured_at.elapsed().as_millis() as u64,
+                        "captureMs": t0.elapsed().as_millis() as u64,
+                        "capturePath": frame.capture_path,
+                        "fps": state.stream_fps.load(Ordering::Relaxed),
+                        "base64": B64.encode(&*frame.data)
+                    }));
                 }
-                return Ok(json!({
-                    "format": fmt,
-                    "width": w,
-                    "height": h,
-                    "ageMs": 0,
-                    "captureMs": t0.elapsed().as_millis() as u64,
-                    "capturePath": cap_path,
-                    "fps": state.stream_fps.load(Ordering::Relaxed),
-                    "base64": B64.encode(&*data_arc)
-                }));
+                return Err(ToolError::Internal(
+                    "Screen Sharing is ON but no frame yet; wait a second and retry.".to_string(),
+                ));
             }
             let frame = {
                 let guard = state.latest_frame.lock().unwrap();
