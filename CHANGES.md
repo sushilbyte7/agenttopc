@@ -1,5 +1,22 @@
 # Changelog
 
+## 1.3.0
+### New features (5)
+- Renamed to AgentToPC with a new icon
+- Fused top notch with Agent Working/Paused, Pause/Resume, Stop and Open dashboard; drag it along the top edge
+- Grey screen border with soft glow replacing the rainbow border; dim static glow while paused
+- Plug-to-connect Connect/Connected button
+- What's new opens inside the app with categories and bullets, no browser redirect
+### Improvements (4)
+- Much faster screen capture with DXGI and automatic fallback
+- Faster clicks, typing and paste; long text pastes instantly
+- Lower idle CPU and RAM use
+- Settings, permissions, folder and autostart migrate automatically from Muse Connect
+### Bug fixes (3)
+- Fixed wake-up delay on the first screenshot after idle
+- Fixed dashboard slowdown while screen sharing
+- Fixed taskbar/Search clicks being blocked while sharing
+
 ## v1.2.1
 
 - Compact default window (760x534).
