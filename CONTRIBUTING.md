@@ -1,6 +1,6 @@
 # Contributing
 
-Thanks for your interest in Muse Connect!
+Thanks for your interest in AgentToPC!
 
 - **Bugs / ideas:** open a GitHub issue with your device, OS version, and steps to reproduce.
 - **Pull requests:** keep them focused. Security fixes are especially welcome — see SECURITY.md first.

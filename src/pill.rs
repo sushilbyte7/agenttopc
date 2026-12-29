@@ -1584,7 +1584,7 @@ pub fn create_pill_window(state: Arc<AppState>) -> HWND {
         surf_h: 0,
     })));
 
-    let class_name = wide("MuseConnectPillClass");
+    let class_name = wide("AgentToPCPillClass");
     let hinst = unsafe { GetModuleHandleW(std::ptr::null()) };
     let wc = WNDCLASSW {
         style: 0,
@@ -1603,7 +1603,7 @@ pub fn create_pill_window(state: Arc<AppState>) -> HWND {
         let hwnd = CreateWindowExW(
             WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
             class_name.as_ptr(),
-            wide("Muse Connect Notch").as_ptr(),
+            wide("AgentToPC Notch").as_ptr(),
             WS_POPUP,
             init_x,
             0,

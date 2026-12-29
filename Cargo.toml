@@ -1,12 +1,13 @@
 [package]
-name = "muse-connect"
+name = "agenttopc"
 version = "1.2.1"
 edition = "2021"
 license = "MIT"
-description = "Muse Connect desktop bridge agent for Windows"
+description = "AgentToPC desktop bridge agent for Windows"
+build = "build.rs"
 
 [[bin]]
-name = "MuseConnect"
+name = "AgentToPC"
 path = "src/main.rs"
 
 [dependencies]

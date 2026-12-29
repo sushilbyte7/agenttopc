@@ -15,11 +15,11 @@ use std::thread;
 use std::time::Duration;
 
 const DEFAULT_API_URL: &str =
-    "https://api.github.com/repos/sushilbyte7/muse-connect/releases/latest";
-const DEFAULT_RELEASES_PAGE: &str = "https://github.com/sushilbyte7/muse-connect/releases/latest";
+    "https://api.github.com/repos/sushilbyte7/agenttopc/releases/latest";
+const DEFAULT_RELEASES_PAGE: &str = "https://github.com/sushilbyte7/agenttopc/releases/latest";
 const BUNDLED_CHANGES_MD: &str = include_str!("../CHANGES.md");
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-const ASSET_NAME: &str = "MuseConnect.exe";
+const ASSET_NAME: &str = "AgentToPC.exe";
 
 fn api_url() -> String {
     std::env::var("MUSE_UPDATE_API_URL")
@@ -338,7 +338,7 @@ pub fn bundled_release_notes() -> ReleaseNotes {
         version: VERSION.to_string(),
         date: String::new(),
         html_url: format!(
-            "https://github.com/sushilbyte7/muse-connect/releases/tag/v{}",
+            "https://github.com/sushilbyte7/agenttopc/releases/tag/v{}",
             VERSION
         ),
         categories,

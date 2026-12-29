@@ -4,6 +4,7 @@ bridge_config.json
 
 # Local runtime files
 activity-log.txt
+AgentToPCFiles/
 MuseConnectFiles/
 
 # Rust build output and compiled binaries

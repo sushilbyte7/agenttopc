@@ -578,7 +578,7 @@ pub fn create_border_window(state: Arc<AppState>) -> HWND {
         bits: std::ptr::null_mut(),
     })));
 
-    let class_name = wide("MuseConnectBorderClass");
+    let class_name = wide("AgentToPCBorderClass");
     let hinst = unsafe { GetModuleHandleW(std::ptr::null()) };
     let wc = WNDCLASSW {
         style: 0,
@@ -597,7 +597,7 @@ pub fn create_border_window(state: Arc<AppState>) -> HWND {
         let hwnd = CreateWindowExW(
             WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TOPMOST,
             class_name.as_ptr(),
-            wide("Muse Connect Border").as_ptr(),
+            wide("AgentToPC Border").as_ptr(),
             WS_POPUP,
             0,
             0,

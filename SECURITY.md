@@ -1,6 +1,6 @@
-# Security — read this before running Muse Connect
+# Security — read this before running AgentToPC
 
-Muse Connect gives a paired AI client **remote control of your PC** within
+AgentToPC gives a paired AI client **remote control of your PC** within
 only the permissions you enable. Treat the pairing code like a password to
 your device.
 
@@ -27,7 +27,7 @@ your device.
    reserved Windows device names, and NTFS alternate data streams are
    blocked).
 8. **Regenerate the pairing code** if it is ever exposed. Your config is
-   stored at `%APPDATA%\MuseConnect\bridge_config.json`.
+   stored at `%APPDATA%\AgentToPC\bridge_config.json`.
 
 ## Protections in v1.2.0
 

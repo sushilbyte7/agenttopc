@@ -2534,7 +2534,7 @@ fn render_dashboard(ctx: &mut UiCtx) -> Option<Pixmap> {
     fill_rect(&mut pm, 0.0, 0.0, sb_w, hf, SIDEBAR_BG);
     fill_rect(&mut pm, sb_w - 1.0, 0.0, 1.0, hf, SIDEBAR_DIVIDER);
 
-    // Top brand row — the ONLY place "Muse Connect" appears visually!
+    // Top brand row — app name ("AgentToPC")
     draw_text(&mut pm, &ctx.fonts, &mut ctx.glyph_cache, 0, 15.0 * s, 50.0 * s, 35.0 * s, APP_NAME, TEXT_PRIMARY, 0.0, None);
 
     // Nav items: General, Permissions, About
@@ -3207,7 +3207,7 @@ fn handle_click(hwnd: HWND, ctx: &mut UiCtx, id: HitId) {
                     .map(|i| i.html_url.clone())
                     .unwrap_or_else(|| {
                         format!(
-                            "https://github.com/sushilbyte7/muse-connect/releases/tag/v{}",
+                            "https://github.com/sushilbyte7/agenttopc/releases/tag/v{}",
                             VERSION
                         )
                     }),
@@ -4118,7 +4118,7 @@ pub fn create_dashboard_window(state: Arc<AppState>) -> HWND {
         surf_h: 0,
     })));
 
-    let class_name = wide("MuseConnectRustDashboard");
+    let class_name = wide("AgentToPCRustDashboard");
     let hinst = unsafe { GetModuleHandleW(std::ptr::null()) };
     let wc = WNDCLASSW {
         style: 0,

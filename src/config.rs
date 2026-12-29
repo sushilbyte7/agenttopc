@@ -5,8 +5,8 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-pub const APP_NAME: &str = "Muse Connect";
-pub const APP_ID: &str = "MuseConnect.DesktopAgent";
+pub const APP_NAME: &str = "AgentToPC";
+pub const APP_ID: &str = "AgentToPC.DesktopAgent";
 pub const VERSION: &str = "1.2.1";
 pub const DEFAULT_PORT: u16 = 8765;
 
@@ -107,12 +107,12 @@ fn default_port() -> u16 {
     DEFAULT_PORT
 }
 
-const OLD_APPROVED_FOLDER_NAME: &str = "UniversalBridgeFiles";
-const NEW_APPROVED_FOLDER_NAME: &str = "MuseConnectFiles";
-const OLD_APPDATA_DIR: &str = "UniversalBridge";
-const NEW_APPDATA_DIR: &str = "MuseConnect";
-const OLD_AUTOSTART_REG_NAME: &str = "UniversalBridgeAgent";
-const NEW_AUTOSTART_REG_NAME: &str = "MuseConnectAgent";
+const NEW_APPROVED_FOLDER_NAME: &str = "AgentToPCFiles";
+const OLD_APPROVED_FOLDER_NAMES: &[&str] = &["MuseConnectFiles", "UniversalBridgeFiles"];
+const NEW_APPDATA_DIR: &str = "AgentToPC";
+const OLD_APPDATA_DIRS: &[&str] = &["MuseConnect", "UniversalBridge"];
+const NEW_AUTOSTART_REG_NAME: &str = "AgentToPCAgent";
+const OLD_AUTOSTART_REG_NAMES: &[&str] = &["MuseConnectAgent", "UniversalBridgeAgent"];
 
 fn user_home() -> String {
     std::env::var("USERPROFILE")
@@ -127,33 +127,19 @@ pub fn default_approved_folder() -> String {
         .to_string()
 }
 
-fn old_default_approved_folder() -> PathBuf {
-    Path::new(&user_home()).join(OLD_APPROVED_FOLDER_NAME)
+fn dir_has_files(path: &Path) -> bool {
+    fs::read_dir(path)
+        .ok()
+        .and_then(|mut it| it.next())
+        .is_some()
 }
 
-/// Move all files/subfolders from `src` into `dst` without deleting user data.
-/// Never overwrites an existing file at `dst`. Removes `src` only when empty.
-fn move_dir_contents(src: &Path, dst: &Path) {
-    let _ = fs::create_dir_all(dst);
-    let Ok(entries) = fs::read_dir(src) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        let from = entry.path();
-        let to = dst.join(entry.file_name());
-        if from.is_dir() {
-            move_dir_contents(&from, &to);
-            let _ = fs::remove_dir(&from);
-        } else if !to.exists() {
-            if fs::rename(&from, &to).is_err() {
-                // Cross-volume fallback: copy first, remove source only on success
-                if fs::copy(&from, &to).is_ok() {
-                    let _ = fs::remove_file(&from);
-                }
-            }
-        }
-    }
-    let _ = fs::remove_dir(src);
+fn old_approved_folders() -> Vec<PathBuf> {
+    let home = user_home();
+    OLD_APPROVED_FOLDER_NAMES
+        .iter()
+        .map(|name| Path::new(&home).join(name))
+        .collect()
 }
 
 fn paths_eq_ci(a: &Path, b: &Path) -> bool {
@@ -200,43 +186,75 @@ pub fn config_path() -> PathBuf {
     exe_dir().join("bridge_config.json")
 }
 
-pub fn old_appdata_config_path() -> Option<PathBuf> {
-    let appdata = std::env::var("APPDATA").ok()?;
+pub fn old_appdata_config_paths() -> Vec<PathBuf> {
+    let Ok(appdata) = std::env::var("APPDATA") else {
+        return Vec::new();
+    };
     if appdata.is_empty() {
-        return None;
+        return Vec::new();
     }
-    Some(
-        PathBuf::from(appdata)
-            .join(OLD_APPDATA_DIR)
-            .join("bridge_config.json"),
-    )
+    OLD_APPDATA_DIRS
+        .iter()
+        .map(|dir| PathBuf::from(&appdata).join(dir).join("bridge_config.json"))
+        .collect()
 }
 
 pub fn legacy_config_path() -> PathBuf {
     exe_dir().join("bridge_config.json")
 }
 
+/// Copies the first existing legacy config into `%APPDATA%\AgentToPC\bridge_config.json`
+/// without overwriting an existing new config. Returns true if a migration occurred.
+pub fn migrate_config_file(new_path: &Path, old_candidates: &[PathBuf]) -> bool {
+    if new_path.exists() {
+        return false;
+    }
+    for old_cfg in old_candidates {
+        if *old_cfg != new_path && old_cfg.exists() {
+            if let Some(parent) = new_path.parent() {
+                let _ = fs::create_dir_all(parent);
+            }
+            if fs::copy(old_cfg, new_path).is_ok() {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Picks the approved folder for config loading:
+/// - Keeps existing custom or non-empty legacy `MuseConnectFiles` / `UniversalBridgeFiles` folders untouched.
+/// - Only new installs (or empty legacy folders) default to `AgentToPCFiles`.
+pub fn resolve_approved_folder(current: &str, old_folders: &[PathBuf], new_default: &Path) -> String {
+    let trimmed = current.trim();
+    if trimmed.is_empty() {
+        for old in old_folders {
+            if dir_has_files(old) {
+                return old.to_string_lossy().to_string();
+            }
+        }
+        return new_default.to_string_lossy().to_string();
+    }
+    let cur_path = Path::new(trimmed);
+    for old in old_folders {
+        if paths_eq_ci(cur_path, old) {
+            if dir_has_files(old) {
+                return old.to_string_lossy().to_string();
+            }
+            return new_default.to_string_lossy().to_string();
+        }
+    }
+    trimmed.to_string()
+}
+
 pub fn load_config() -> Config {
     let path = config_path();
     let legacy = legacy_config_path();
-    let old_appdata = old_appdata_config_path();
+    let mut old_candidates = old_appdata_config_paths();
+    old_candidates.push(legacy);
 
-    // One-time config migration so pairing code & settings survive renaming:
-    // 1. Prefer old %APPDATA% config directory if new config does not exist yet.
-    // 2. Otherwise fall back to legacy config next to the EXE.
-    if !path.exists() {
-        if let Some(old_cfg) = old_appdata.as_ref().filter(|p| **p != path && p.exists()) {
-            if let Some(parent) = path.parent() {
-                let _ = fs::create_dir_all(parent);
-            }
-            let _ = fs::copy(old_cfg, &path);
-        } else if path != legacy && legacy.exists() {
-            if let Some(parent) = path.parent() {
-                let _ = fs::create_dir_all(parent);
-            }
-            let _ = fs::copy(&legacy, &path);
-        }
-    }
+    // One-time config migration so pairing code, settings, permissions, folder, and notch_x survive rename.
+    let _migrated = migrate_config_file(&path, &old_candidates);
 
     let mut cfg = Config::default();
     let mut needs_save = false;
@@ -255,10 +273,6 @@ pub fn load_config() -> Config {
                     parsed.pairing_code = new_pairing_code();
                     needs_save = true;
                 }
-                if parsed.approved_folder.is_empty() {
-                    parsed.approved_folder = default_approved_folder();
-                    needs_save = true;
-                }
                 if parsed.port == 0 {
                     parsed.port = DEFAULT_PORT;
                     needs_save = true;
@@ -268,18 +282,16 @@ pub fn load_config() -> Config {
         }
     }
 
-    // One-time approved folder migration from old default name to MuseConnectFiles.
-    let old_folder = old_default_approved_folder();
+    // Preserve old MuseConnectFiles (or UniversalBridgeFiles) if it exists with files;
+    // only new installs (or empty legacy folders) get AgentToPCFiles as default.
+    let old_folders = old_approved_folders();
     let new_folder = PathBuf::from(default_approved_folder());
-    if paths_eq_ci(Path::new(&cfg.approved_folder), &old_folder) {
-        if old_folder.exists() {
-            move_dir_contents(&old_folder, &new_folder);
-        } else {
-            let _ = fs::create_dir_all(&new_folder);
-        }
-        cfg.approved_folder = new_folder.to_string_lossy().to_string();
+    let resolved = resolve_approved_folder(&cfg.approved_folder, &old_folders, &new_folder);
+    if resolved != cfg.approved_folder {
+        cfg.approved_folder = resolved;
         needs_save = true;
-    } else if !Path::new(&cfg.approved_folder).exists() {
+    }
+    if !Path::new(&cfg.approved_folder).exists() {
         let _ = fs::create_dir_all(&cfg.approved_folder);
     }
 
@@ -320,15 +332,17 @@ pub fn ensure_windows_autostart(enabled: bool) -> Result<String, String> {
 
     let subkey = wide("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
     let value_name = wide(NEW_AUTOSTART_REG_NAME);
-    let old_value_name = wide(OLD_AUTOSTART_REG_NAME);
     let mut hkey: HKEY = std::ptr::null_mut();
     unsafe {
         let rc = RegOpenKeyExW(HKEY_CURRENT_USER, subkey.as_ptr(), 0, KEY_SET_VALUE, &mut hkey);
         if rc != 0 {
             return Err(format!("RegOpenKeyExW failed: {}", rc));
         }
-        // Clean up old autostart entry name so we never leave a duplicate Run key.
-        let _ = RegDeleteValueW(hkey, old_value_name.as_ptr());
+        // Clean up old autostart entry names so we never leave duplicate Run keys.
+        for old_name in OLD_AUTOSTART_REG_NAMES {
+            let old_w = wide(old_name);
+            let _ = RegDeleteValueW(hkey, old_w.as_ptr());
+        }
         let result = if enabled {
             let exe = std::env::current_exe()
                 .map_err(|e| e.to_string())?
@@ -356,5 +370,62 @@ pub fn ensure_windows_autostart(enabled: bool) -> Result<String, String> {
         };
         RegCloseKey(hkey);
         result
+    }
+}
+
+/// Removes legacy autostart Run entries (`MuseConnectAgent`, `UniversalBridgeAgent`)
+/// and registers `AgentToPCAgent` only when autostart was enabled in config.
+pub fn migrate_autostart(cfg: &Config) {
+    let _ = ensure_windows_autostart(cfg.autostart_bridge);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn migrate_config_copies_only_when_new_missing() {
+        let base = std::env::temp_dir().join(format!("agenttopc_mig_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let old_dir = base.join("MuseConnect");
+        let new_dir = base.join("AgentToPC");
+        fs::create_dir_all(&old_dir).unwrap();
+        let old_cfg = old_dir.join("bridge_config.json");
+        let new_cfg = new_dir.join("bridge_config.json");
+        fs::write(&old_cfg, r#"{"pairing_code":"123456","notch_x":0.75}"#).unwrap();
+
+        assert!(migrate_config_file(&new_cfg, &[old_cfg.clone()]));
+        let copied = fs::read_to_string(&new_cfg).unwrap();
+        assert!(copied.contains("123456") && copied.contains("0.75"));
+
+        // Must NOT overwrite existing new config
+        fs::write(&new_cfg, r#"{"pairing_code":"999999"}"#).unwrap();
+        assert!(!migrate_config_file(&new_cfg, &[old_cfg]));
+        assert!(fs::read_to_string(&new_cfg).unwrap().contains("999999"));
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn resolve_approved_folder_keeps_nonempty_legacy() {
+        let base = std::env::temp_dir().join(format!("agenttopc_dir_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let old_nonempty = base.join("MuseConnectFiles");
+        let new_def = base.join("AgentToPCFiles");
+        fs::create_dir_all(&old_nonempty).unwrap();
+        fs::write(old_nonempty.join("keep.txt"), "hi").unwrap();
+
+        // Non-empty legacy folder must be kept as-is
+        assert_eq!(
+            resolve_approved_folder(&old_nonempty.to_string_lossy(), &[old_nonempty.clone()], &new_def),
+            old_nonempty.to_string_lossy()
+        );
+        // Empty legacy folder switches to new default
+        let _ = fs::remove_file(old_nonempty.join("keep.txt"));
+        let old_str = old_nonempty.to_string_lossy().to_string();
+        assert_eq!(
+            resolve_approved_folder(&old_str, &[old_nonempty], &new_def),
+            new_def.to_string_lossy()
+        );
+        let _ = fs::remove_dir_all(&base);
     }
 }

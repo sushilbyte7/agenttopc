@@ -1,0 +1,34 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256">
+  <!-- Solid black rounded-square background -->
+  <rect x="0" y="0" width="256" height="256" rx="54" ry="54" fill="#000000"/>
+
+  <!-- Frame A (top-left, drawn first so B passes over at top-right crossing) -->
+  <rect x="38" y="38" width="112" height="112" rx="20" ry="20"
+        fill="none" stroke="#FFFFFF" stroke-width="18"/>
+
+  <!-- Black interlock gap cutting A where B's top edge crosses over A's right edge -->
+  <rect x="106" y="106" width="112" height="112" rx="20" ry="20"
+        fill="none" stroke="#000000" stroke-width="34"
+        clip-path="url(#topRightCrossing)"/>
+
+  <!-- Frame B (bottom-right) -->
+  <rect x="106" y="106" width="112" height="112" rx="20" ry="20"
+        fill="none" stroke="#FFFFFF" stroke-width="18"/>
+
+  <!-- Black interlock gap + A's bottom edge passing back OVER B at bottom-left crossing -->
+  <g clip-path="url(#bottomLeftCrossing)">
+    <rect x="38" y="38" width="112" height="112" rx="20" ry="20"
+          fill="none" stroke="#000000" stroke-width="34"/>
+    <rect x="38" y="38" width="112" height="112" rx="20" ry="20"
+          fill="none" stroke="#FFFFFF" stroke-width="18"/>
+  </g>
+
+  <defs>
+    <clipPath id="topRightCrossing">
+      <rect x="120" y="80" width="60" height="50"/>
+    </clipPath>
+    <clipPath id="bottomLeftCrossing">
+      <rect x="76" y="122" width="52" height="52"/>
+    </clipPath>
+  </defs>
+</svg>

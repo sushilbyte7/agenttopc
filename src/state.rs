@@ -1,6 +1,6 @@
 use crate::config::{
     config_path, default_approved_folder, exe_dir, load_config, new_pairing_code,
-    old_appdata_config_path, save_config, Config,
+    old_appdata_config_paths, save_config, Config,
 };
 use std::collections::{HashMap, VecDeque};
 use std::fs::{create_dir_all, remove_file};
@@ -225,13 +225,14 @@ impl AppState {
         if let Some(p) = config_path().parent() {
             dirs.push(p.to_path_buf());
         }
-        if let Some(old_cfg) = old_appdata_config_path() {
+        for old_cfg in old_appdata_config_paths() {
             if let Some(p) = old_cfg.parent() {
                 dirs.push(p.to_path_buf());
             }
         }
         if let Ok(home) = std::env::var("USERPROFILE").or_else(|_| std::env::var("HOME")) {
-            dirs.push(PathBuf::from(home).join("UniversalBridgeFiles"));
+            dirs.push(PathBuf::from(&home).join("MuseConnectFiles"));
+            dirs.push(PathBuf::from(&home).join("UniversalBridgeFiles"));
         }
         dirs.push(exe_dir());
         for dir in dirs {

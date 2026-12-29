@@ -76,7 +76,7 @@ fn handle_request(state: Arc<AppState>, mut req: Request) {
                     req,
                     200,
                     json!({
-                        "name": "muse-connect-desktop",
+                        "name": "agenttopc-desktop",
                         "version": VERSION,
                         "tools": tools_list(),
                     }),

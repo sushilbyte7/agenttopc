@@ -86,10 +86,10 @@ fn main() {
         let h = CreateMutexW(
             std::ptr::null(),
             0,
-            wide("Local\\MuseConnectDesktopAgentSingleInstance").as_ptr(),
+            wide("Local\\AgentToPCDesktopAgentSingleInstance").as_ptr(),
         );
         if !h.is_null() && GetLastError() == ERROR_ALREADY_EXISTS {
-            let existing = FindWindowW(wide("MuseConnectRustDashboard").as_ptr(), std::ptr::null());
+            let existing = FindWindowW(wide("AgentToPCRustDashboard").as_ptr(), std::ptr::null());
             if !existing.is_null() {
                 ShowWindow(existing, SW_SHOW);
                 ShowWindow(existing, SW_RESTORE);
@@ -102,6 +102,8 @@ fn main() {
 
     updater::cleanup_old_exe();
     let state = AppState::new();
+    // Migrate legacy autostart entry names; create AgentToPCAgent only if enabled.
+    config::migrate_autostart(&state.cfg.lock().unwrap());
     state.delete_legacy_activity_logs();
     let _ = state.approved_folder();
     state.log(format!("{} started.", APP_NAME));

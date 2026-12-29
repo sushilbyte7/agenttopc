@@ -24,27 +24,27 @@ jobs:
         shell: pwsh
         run: |
           choco install innosetup -y --no-progress
-          & "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" installer\MuseConnect.iss
+          & "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" installer\AgentToPC.iss
       - name: Stage assets
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force dist | Out-Null
-          Copy-Item target\release\MuseConnect.exe dist\
-          Copy-Item installer\MuseConnect-Setup.exe dist\
+          Copy-Item target\release\AgentToPC.exe dist\
+          Copy-Item installer\AgentToPC-Setup.exe dist\
           Get-ChildItem dist | Select-Object Name, Length
       - uses: actions/upload-artifact@v6
         with:
-          name: muse-connect
+          name: agenttopc
           path: dist/*
       - name: Publish release
         if: startsWith(github.ref, 'refs/tags/')
         uses: softprops/action-gh-release@v3
         with:
-          name: Muse Connect ${{ github.ref_name }}
+          name: AgentToPC ${{ github.ref_name }}
           files: dist/*
           body: |
-            Rust version replaces Python: about 2 MB instead of 30 MB, faster start, new compact design (General / Permissions / About).
-            - MuseConnect-Setup.exe (recommended, no admin) and MuseConnect.exe (portable)
+            Rust version: about 2 MB, fast start, compact design (General / Permissions / About).
+            - AgentToPC-Setup.exe (recommended, no admin) and AgentToPC.exe (portable)
             - Masked pairing code, folder picker, self-update from About page
             - Pause stops all agent actions, settings stay unchanged
             - Emergency disconnect turns every permission off
