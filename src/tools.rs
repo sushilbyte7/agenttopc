@@ -830,8 +830,8 @@ fn call_tool_impl(state: &Arc<AppState>, name: &str, args: &Value) -> Result<Val
             const CAP_BYTES: usize = 20_000;
             let visible = state.is_visible_mode();
             if visible {
-                // Visible mode: open a real visible CMD window so the user sees the command and output.
-                const CREATE_NEW_CONSOLE: u32 = 0x0000_0010;
+                // Visible mode: launch native conhost.exe (bypasses Windows Terminal cold-start overhead)
+                // with a real visible CMD window titled "AgentToPC - Running command".
                 let stamp = format!(
                     "{}_{}",
                     std::process::id(),
@@ -841,23 +841,26 @@ fn call_tool_impl(state: &Arc<AppState>, name: &str, args: &Value) -> Result<Val
                 let bat_path = tmp.join(format!("agenttopc_cmd_{}.cmd", stamp));
                 let out_path = tmp.join(format!("agenttopc_out_{}.tmp", stamp));
                 let err_path = tmp.join(format!("agenttopc_err_{}.tmp", stamp));
+                let rc_path = tmp.join(format!("agenttopc_rc_{}.tmp", stamp));
+                // Use `call :agenttopc_run` so commands with quotes, spaces, pipes, parens, and unicode work safely;
+                // redirect `>"<rc>" echo %RC%` so single-digit exit codes (0..9) are never parsed as fd redirects.
                 let script = format!(
-                    "@echo off\r\ntitle AgentToPC - Running command\r\necho ^> {}\r\necho.\r\n({}) >\"{}\" 2>\"{}\"\r\nset \"RC=%ERRORLEVEL%\"\r\nif exist \"{}\" type \"{}\"\r\nif exist \"{}\" type \"{}\"\r\nexit /b %RC%\r\n",
+                    "@echo off\r\ntitle AgentToPC - Running command\r\necho ^> {}\r\necho.\r\ncall :agenttopc_run >\"{}\" 2>\"{}\"\r\nset \"RC=%ERRORLEVEL%\"\r\n>\"{}\" echo %RC%\r\nfor %%F in (\"{}\") do if %%~zF gtr 0 type \"{}\"\r\nfor %%F in (\"{}\") do if %%~zF gtr 0 type \"{}\"\r\nexit /b %RC%\r\n:agenttopc_run\r\n{}\r\n",
                     escape_cmd_echo(&preview),
+                    out_path.to_string_lossy(),
+                    err_path.to_string_lossy(),
+                    rc_path.to_string_lossy(),
+                    out_path.to_string_lossy(),
+                    out_path.to_string_lossy(),
+                    err_path.to_string_lossy(),
+                    err_path.to_string_lossy(),
                     command,
-                    out_path.to_string_lossy(),
-                    err_path.to_string_lossy(),
-                    out_path.to_string_lossy(),
-                    out_path.to_string_lossy(),
-                    err_path.to_string_lossy(),
-                    err_path.to_string_lossy(),
                 );
                 fs::write(&bat_path, script).map_err(|e| ToolError::Internal(e.to_string()))?;
 
-                let mut child = Command::new("cmd.exe")
-                    .args(["/C", &bat_path.to_string_lossy()])
+                let mut child = Command::new("conhost.exe")
+                    .args(["cmd.exe", "/D", "/C", &bat_path.to_string_lossy()])
                     .current_dir(&folder)
-                    .creation_flags(CREATE_NEW_CONSOLE)
                     .spawn()
                     .map_err(|e| {
                         let _ = fs::remove_file(&bat_path);
@@ -867,7 +870,7 @@ fn call_tool_impl(state: &Arc<AppState>, name: &str, args: &Value) -> Result<Val
                 let pid = child.id();
                 let deadline = Instant::now() + Duration::from_secs(timeout_s);
                 let mut timed_out = false;
-                let exit_code = loop {
+                let proc_code = loop {
                     match child.try_wait() {
                         Ok(Some(status)) => break status.code(),
                         Ok(None) => {
@@ -881,16 +884,25 @@ fn call_tool_impl(state: &Arc<AppState>, name: &str, args: &Value) -> Result<Val
                                 let _ = child.wait();
                                 break None;
                             }
-                            thread::sleep(Duration::from_millis(25));
+                            thread::sleep(Duration::from_millis(2));
                         }
                         Err(_) => break None,
                     }
+                };
+                let exit_code = if timed_out {
+                    None
+                } else {
+                    fs::read_to_string(&rc_path)
+                        .ok()
+                        .and_then(|s| s.trim().parse::<i32>().ok())
+                        .or(proc_code)
                 };
                 let (raw_out, orig_out_bytes) = read_file_capped(&out_path, CAP_BYTES);
                 let (raw_err, orig_err_bytes) = read_file_capped(&err_path, CAP_BYTES);
                 let _ = fs::remove_file(&bat_path);
                 let _ = fs::remove_file(&out_path);
                 let _ = fs::remove_file(&err_path);
+                let _ = fs::remove_file(&rc_path);
                 let (stdout, stdout_trunc) =
                     format_capped_output(&raw_out, orig_out_bytes, CAP_BYTES);
                 let (stderr, stderr_trunc) =
