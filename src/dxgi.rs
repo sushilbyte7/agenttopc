@@ -268,7 +268,7 @@ unsafe impl Send for DxgiInner {}
 impl DxgiInner {
     fn new() -> Self {
         #[cfg(debug_assertions)]
-        let forced_fail = std::env::var("MUSE_FORCE_DXGI_FAIL")
+        let forced_fail = std::env::var("AGENTTOPC_FORCE_DXGI_FAIL")
             .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
             .unwrap_or(false);
         #[cfg(not(debug_assertions))]

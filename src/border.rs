@@ -611,7 +611,7 @@ pub fn create_border_window(state: Arc<AppState>) -> HWND {
         if !hwnd.is_null() {
             // Exclude border from all screenshots / live stream captures (Win10 2004+/Win11).
             #[cfg(debug_assertions)]
-            let exclude = std::env::var("MUSE_BORDER_CAPTURE_PROOF").is_err();
+            let exclude = std::env::var("AGENTTOPC_BORDER_CAPTURE_PROOF").is_err();
             #[cfg(not(debug_assertions))]
             let exclude = true;
             if exclude {

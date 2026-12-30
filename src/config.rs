@@ -110,6 +110,7 @@ fn default_port() -> u16 {
     DEFAULT_PORT
 }
 
+// Migration: legacy names kept solely to migrate existing installs without losing settings.
 const NEW_APPROVED_FOLDER_NAME: &str = "AgentToPCFiles";
 const OLD_APPROVED_FOLDER_NAMES: &[&str] = &["MuseConnectFiles", "UniversalBridgeFiles"];
 const NEW_APPDATA_DIR: &str = "AgentToPC";

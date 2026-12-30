@@ -261,6 +261,7 @@ impl AppState {
             }
         }
         if let Ok(home) = std::env::var("USERPROFILE").or_else(|_| std::env::var("HOME")) {
+            // Migration: remove leftover activity-log.txt from legacy approved folders.
             dirs.push(PathBuf::from(&home).join("MuseConnectFiles"));
             dirs.push(PathBuf::from(&home).join("UniversalBridgeFiles"));
         }

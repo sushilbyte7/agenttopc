@@ -577,7 +577,7 @@ static UI_STATE: OnceLock<std::sync::Mutex<Option<UiCtx>>> = OnceLock::new();
 
 fn effective_scale(hwnd: HWND) -> f32 {
     #[cfg(debug_assertions)]
-    if let Ok(val) = std::env::var("MUSE_TEST_SCALE") {
+    if let Ok(val) = std::env::var("AGENTTOPC_TEST_SCALE") {
         if let Ok(parsed) = val.parse::<f32>() {
             if (0.75..=2.5).contains(&parsed) {
                 return parsed;
