@@ -1,5 +1,21 @@
 # Changelog
 
+## 1.4.0
+## New features
+- Stealth and Visible modes: Stealth works fast in the background, Visible shows every action live in the notch, a live terminal window, and the activity log
+- Starts hidden in the system tray and disconnected; press Connect when you want your agent to join
+- If an update is available at Windows start, the dashboard opens showing the update notice, still disconnected
+- Local and Tailscale addresses are masked with stars, with an eye button to reveal them
+- Connecting agents now learn the fast path automatically: paste, batch, shortcuts, and safety rules are in the tool descriptions, README, and connect info
+## Improvements
+- Visible terminal window stays readable for 2 seconds after a command finishes, never steals focus, and runs as fast as Stealth
+- Dashboard window edge is pure black in every state, no white border on focus loss
+- Dead code and old naming removed, no behaviour change
+## Security fixes
+- Updater only downloads from this repo's GitHub releases
+- Activity log no longer records typed text or commands
+- Test switches have no effect in release builds
+
 ## 1.3.0
 ### New features (5)
 - Renamed to AgentToPC with a new icon
