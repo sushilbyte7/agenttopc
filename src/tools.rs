@@ -352,7 +352,7 @@ fn has_shell_metachar(s: &str) -> bool {
     })
 }
 
-fn read_pipe_capped(mut pipe: impl Read, cap: usize) -> (Vec<u8>, usize) {
+fn read_pipe_capped(mut pipe: impl Read, cap: usize, tee_console: bool) -> (Vec<u8>, usize) {
     let mut kept = Vec::with_capacity(cap.min(64 * 1024));
     let mut total = 0usize;
     let mut buf = [0u8; 8192];
@@ -364,6 +364,9 @@ fn read_pipe_capped(mut pipe: impl Read, cap: usize) -> (Vec<u8>, usize) {
                 if kept.len() < cap {
                     let take = (cap - kept.len()).min(n);
                     kept.extend_from_slice(&buf[..take]);
+                }
+                if tee_console {
+                    crate::console_view::append_output(&buf[..n]);
                 }
             }
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
@@ -605,28 +608,6 @@ fn describe_action(name: &str, args: &Value) -> Option<String> {
     Some(label)
 }
 
-fn read_file_capped(path: &Path, cap: usize) -> (Vec<u8>, usize) {
-    let Ok(f) = fs::File::open(path) else {
-        return (Vec::new(), 0);
-    };
-    read_pipe_capped(f, cap)
-}
-
-fn escape_cmd_echo(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for ch in s.chars() {
-        match ch {
-            '^' | '&' | '|' | '<' | '>' | '%' => {
-                out.push('^');
-                out.push(ch);
-            }
-            '\r' | '\n' => out.push(' '),
-            _ => out.push(ch),
-        }
-    }
-    out
-}
-
 pub fn call_tool(state: &Arc<AppState>, name: &str, args: &Value) -> Result<Value, ToolError> {
     let visible = state.is_visible_mode();
     let action_label = if visible {
@@ -830,115 +811,60 @@ fn call_tool_impl(state: &Arc<AppState>, name: &str, args: &Value) -> Result<Val
             const CAP_BYTES: usize = 20_000;
             let visible = state.is_visible_mode();
             if visible {
-                // Visible mode: launch native conhost.exe (bypasses Windows Terminal cold-start overhead)
-                // with a real visible CMD window titled "AgentToPC - Running command".
-                let stamp = format!(
-                    "{}_{}",
-                    std::process::id(),
-                    state.start_instant.elapsed().as_nanos()
-                );
-                let tmp = std::env::temp_dir();
-                let bat_path = tmp.join(format!("agenttopc_cmd_{}.cmd", stamp));
-                let out_path = tmp.join(format!("agenttopc_out_{}.tmp", stamp));
-                let err_path = tmp.join(format!("agenttopc_err_{}.tmp", stamp));
-                let rc_path = tmp.join(format!("agenttopc_rc_{}.tmp", stamp));
-                // Use `call :agenttopc_run` so commands with quotes, spaces, pipes, parens, and unicode work safely;
-                // redirect `>"<rc>" echo %RC%` so single-digit exit codes (0..9) are never parsed as fd redirects.
-                let script = format!(
-                    "@echo off\r\ntitle AgentToPC - Running command\r\necho ^> {}\r\necho.\r\ncall :agenttopc_run >\"{}\" 2>\"{}\"\r\nset \"RC=%ERRORLEVEL%\"\r\n>\"{}\" echo %RC%\r\nfor %%F in (\"{}\") do if %%~zF gtr 0 type \"{}\"\r\nfor %%F in (\"{}\") do if %%~zF gtr 0 type \"{}\"\r\nexit /b %RC%\r\n:agenttopc_run\r\n{}\r\n",
-                    escape_cmd_echo(&preview),
-                    out_path.to_string_lossy(),
-                    err_path.to_string_lossy(),
-                    rc_path.to_string_lossy(),
-                    out_path.to_string_lossy(),
-                    out_path.to_string_lossy(),
-                    err_path.to_string_lossy(),
-                    err_path.to_string_lossy(),
-                    command,
-                );
-                fs::write(&bat_path, script).map_err(|e| ToolError::Internal(e.to_string()))?;
-
-                let mut child = Command::new("conhost.exe")
-                    .args(["cmd.exe", "/D", "/C", &bat_path.to_string_lossy()])
-                    .current_dir(&folder)
-                    .spawn()
-                    .map_err(|e| {
-                        let _ = fs::remove_file(&bat_path);
-                        ToolError::Internal(e.to_string())
-                    })?;
-
-                let pid = child.id();
-                let deadline = Instant::now() + Duration::from_secs(timeout_s);
-                let mut timed_out = false;
-                let proc_code = loop {
-                    match child.try_wait() {
-                        Ok(Some(status)) => break status.code(),
-                        Ok(None) => {
-                            if Instant::now() >= deadline {
-                                timed_out = true;
-                                let _ = Command::new("taskkill")
-                                    .args(["/PID", &pid.to_string(), "/T", "/F"])
-                                    .creation_flags(0x0800_0000)
-                                    .output();
-                                let _ = child.kill();
-                                let _ = child.wait();
-                                break None;
-                            }
-                            thread::sleep(Duration::from_millis(2));
-                        }
-                        Err(_) => break None,
-                    }
-                };
-                let exit_code = if timed_out {
-                    None
-                } else {
-                    fs::read_to_string(&rc_path)
-                        .ok()
-                        .and_then(|s| s.trim().parse::<i32>().ok())
-                        .or(proc_code)
-                };
-                let (raw_out, orig_out_bytes) = read_file_capped(&out_path, CAP_BYTES);
-                let (raw_err, orig_err_bytes) = read_file_capped(&err_path, CAP_BYTES);
-                let _ = fs::remove_file(&bat_path);
-                let _ = fs::remove_file(&out_path);
-                let _ = fs::remove_file(&err_path);
-                let _ = fs::remove_file(&rc_path);
-                let (stdout, stdout_trunc) =
-                    format_capped_output(&raw_out, orig_out_bytes, CAP_BYTES);
-                let (stderr, stderr_trunc) =
-                    format_capped_output(&raw_err, orig_err_bytes, CAP_BYTES);
-                return Ok(json!({
-                    "exitCode": exit_code,
-                    "timedOut": timed_out,
-                    "cwd": folder,
-                    "stdout": stdout,
-                    "stderr": stderr,
-                    "stdoutTruncated": stdout_trunc,
-                    "stderrTruncated": stderr_trunc,
-                    "stdoutBytes": orig_out_bytes,
-                    "stderrBytes": orig_err_bytes
-                }));
+                crate::console_view::begin_command(&preview);
             }
 
-            let mut child = Command::new("cmd.exe")
-                .args(["/C", &command])
+            let mut cmd = Command::new("cmd.exe");
+            let mut temp_cmd: Option<PathBuf> = None;
+            if visible {
+                if command.is_ascii() {
+                    // Pass command verbatim so cmd.exe receives exact quotes without C-runtime \" escaping.
+                    cmd.arg("/C").raw_arg(&command);
+                } else {
+                    // cmd.exe /C maps non-ASCII literals via OEM codepage; a UTF-8 .cmd preserves raw UTF-8 bytes
+                    // with zero chcp overhead while keeping stdout/stderr piped and live-streamed.
+                    let bat = std::env::temp_dir().join(format!(
+                        "agenttopc_u_{}_{}.cmd",
+                        std::process::id(),
+                        state.start_instant.elapsed().as_nanos()
+                    ));
+                    let body = format!("@echo off\r\n{}\r\n", command);
+                    fs::write(&bat, body).map_err(|e| {
+                        crate::console_view::end_command(None, false);
+                        ToolError::Internal(e.to_string())
+                    })?;
+                    cmd.args(["/D", "/C", &bat.to_string_lossy()]);
+                    temp_cmd = Some(bat);
+                }
+            } else {
+                cmd.args(["/C", &command]);
+            }
+            let mut child = cmd
                 .current_dir(&folder)
                 .creation_flags(0x0800_0000)
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped())
                 .spawn()
-                .map_err(|e| ToolError::Internal(e.to_string()))?;
+                .map_err(|e| {
+                    if let Some(ref b) = temp_cmd {
+                        let _ = fs::remove_file(b);
+                    }
+                    if visible {
+                        crate::console_view::end_command(None, false);
+                    }
+                    ToolError::Internal(e.to_string())
+                })?;
 
             // Drain stdout/stderr concurrently on reader threads so pipes never deadlock at >64 KB.
             let pid = child.id();
             let out_handle = child
                 .stdout
                 .take()
-                .map(|pipe| thread::spawn(move || read_pipe_capped(pipe, CAP_BYTES)));
+                .map(|pipe| thread::spawn(move || read_pipe_capped(pipe, CAP_BYTES, visible)));
             let err_handle = child
                 .stderr
                 .take()
-                .map(|pipe| thread::spawn(move || read_pipe_capped(pipe, CAP_BYTES)));
+                .map(|pipe| thread::spawn(move || read_pipe_capped(pipe, CAP_BYTES, visible)));
 
             let deadline = Instant::now() + Duration::from_secs(timeout_s);
             let mut timed_out = false;
@@ -968,6 +894,12 @@ fn call_tool_impl(state: &Arc<AppState>, name: &str, args: &Value) -> Result<Val
             let (raw_err, orig_err_bytes) = err_handle
                 .and_then(|h| h.join().ok())
                 .unwrap_or_else(|| (Vec::new(), 0));
+            if let Some(ref b) = temp_cmd {
+                let _ = fs::remove_file(b);
+            }
+            if visible {
+                crate::console_view::end_command(exit_code, timed_out);
+            }
             let (stdout, stdout_trunc) = format_capped_output(&raw_out, orig_out_bytes, CAP_BYTES);
             let (stderr, stderr_trunc) = format_capped_output(&raw_err, orig_err_bytes, CAP_BYTES);
             Ok(json!({
@@ -1501,7 +1433,7 @@ mod tests {
     #[test]
     fn pipe_cap_counts_total_bytes() {
         let data = vec![b'A'; 50_000];
-        let (kept, total) = read_pipe_capped(&data[..], 20_000);
+        let (kept, total) = read_pipe_capped(&data[..], 20_000, false);
         assert_eq!(kept.len(), 20_000);
         assert_eq!(total, 50_000);
         let (txt, trunc) = format_capped_output(&kept, total, 20_000);
@@ -1513,7 +1445,7 @@ mod tests {
     #[test]
     fn pipe_under_cap_not_truncated() {
         let data = b"hello world";
-        let (kept, total) = read_pipe_capped(&data[..], 20_000);
+        let (kept, total) = read_pipe_capped(&data[..], 20_000, false);
         let (txt, trunc) = format_capped_output(&kept, total, 20_000);
         assert!(!trunc);
         assert_eq!(txt, "hello world");

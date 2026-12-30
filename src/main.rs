@@ -2,6 +2,7 @@
 
 mod border;
 mod config;
+mod console_view;
 mod dxgi;
 mod pill;
 mod server;
