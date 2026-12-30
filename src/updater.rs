@@ -16,16 +16,17 @@ use std::time::Duration;
 
 const DEFAULT_API_URL: &str =
     "https://api.github.com/repos/sushilbyte7/agenttopc/releases/latest";
+const ALLOWED_DOWNLOAD_PREFIX: &str =
+    "https://github.com/sushilbyte7/agenttopc/releases/download/";
 const DEFAULT_RELEASES_PAGE: &str = "https://github.com/sushilbyte7/agenttopc/releases/latest";
 const BUNDLED_CHANGES_MD: &str = include_str!("../CHANGES.md");
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const ASSET_NAME: &str = "AgentToPC.exe";
 
-fn api_url() -> String {
-    std::env::var("MUSE_UPDATE_API_URL")
-        .ok()
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or_else(|| DEFAULT_API_URL.to_string())
+pub fn is_allowed_download_url(url: &str) -> bool {
+    let trimmed = url.trim();
+    trimmed.starts_with(ALLOWED_DOWNLOAD_PREFIX)
+        && !trimmed.chars().any(|c| c.is_whitespace() || c.is_control())
 }
 
 pub fn cleanup_old_exe() {
@@ -61,7 +62,6 @@ pub fn is_newer_version(candidate: &str, current: &str) -> bool {
 }
 
 fn fetch_latest_release() -> Result<Option<UpdateInfo>, String> {
-    let url = api_url();
     let ua = format!("{}/{}", APP_NAME.replace(' ', ""), VERSION);
     let out = Command::new("curl.exe")
         .args([
@@ -73,7 +73,7 @@ fn fetch_latest_release() -> Result<Option<UpdateInfo>, String> {
             &ua,
             "-H",
             "Accept: application/vnd.github+json",
-            &url,
+            DEFAULT_API_URL,
         ])
         .creation_flags(CREATE_NO_WINDOW)
         .output()
@@ -127,6 +127,9 @@ fn fetch_latest_release() -> Result<Option<UpdateInfo>, String> {
         .and_then(|x| x.as_str())
         .ok_or_else(|| "Release asset missing download URL.".to_string())?
         .to_string();
+    if !is_allowed_download_url(&download_url) {
+        return Err("Update failed: untrusted download URL.".to_string());
+    }
     let size = asset.get("size").and_then(|x| x.as_u64()).unwrap_or(0);
     Ok(Some(UpdateInfo {
         version: ver_clean,
@@ -347,7 +350,6 @@ pub fn bundled_release_notes() -> ReleaseNotes {
 }
 
 fn fetch_release_notes_remote() -> Result<ReleaseNotes, String> {
-    let url = api_url();
     let ua = format!("{}/{}", APP_NAME.replace(' ', ""), VERSION);
     let out = Command::new("curl.exe")
         .args([
@@ -359,7 +361,7 @@ fn fetch_release_notes_remote() -> Result<ReleaseNotes, String> {
             &ua,
             "-H",
             "Accept: application/vnd.github+json",
-            &url,
+            DEFAULT_API_URL,
         ])
         .creation_flags(CREATE_NO_WINDOW)
         .output()
@@ -530,6 +532,13 @@ pub fn download_and_install_async(state: Arc<AppState>) {
     state.notify_ui(WM_APP_REFRESH);
 
     thread::spawn(move || {
+        if !is_allowed_download_url(&info.download_url) {
+            let msg = "Update failed: untrusted download URL.".to_string();
+            state.log(format!("Update failed: {}", msg));
+            *state.update_status.lock().unwrap() = UpdateStatus::Error(msg);
+            state.notify_ui(WM_APP_REFRESH);
+            return;
+        }
         let exe = match std::env::current_exe() {
             Ok(p) => p,
             Err(e) => {
@@ -723,5 +732,23 @@ https://github.com/example/compare/v1...v2
         assert_eq!(format_release_date("2026-12-27T10:22:33Z"), "2026-12-27");
         assert_eq!(format_release_date(""), "");
         assert_eq!(format_release_date("invalid"), "");
+    }
+
+    #[test]
+    fn download_url_allowlist_locks_to_repo_releases() {
+        assert!(is_allowed_download_url(
+            "https://github.com/sushilbyte7/agenttopc/releases/download/v1.3.1/AgentToPC.exe"
+        ));
+        for bad in [
+            "http://github.com/sushilbyte7/agenttopc/releases/download/v1.3.1/AgentToPC.exe",
+            "https://github.com/otheruser/agenttopc/releases/download/v1.3.1/AgentToPC.exe",
+            "https://github.com/sushilbyte7/otherrepo/releases/download/v1.3.1/AgentToPC.exe",
+            "https://evil.example/AgentToPC.exe",
+            "https://github.com/sushilbyte7/agenttopc/releases/download/v1.3.1/AgentToPC.exe --output x",
+            "file:///C:/temp/AgentToPC.exe",
+            "",
+        ] {
+            assert!(!is_allowed_download_url(bad), "should refuse {}", bad);
+        }
     }
 }

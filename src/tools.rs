@@ -822,7 +822,7 @@ fn call_tool_impl(state: &Arc<AppState>, name: &str, args: &Value) -> Result<Val
             let folder = state.approved_folder();
             let preview: String = command.chars().take(300).collect();
             if !state.is_visible_mode() {
-                state.log(format!("shell.exec (timeout {}s): {}", timeout_s, preview));
+                state.log(format!("shell.exec (timeout {}s)", timeout_s));
             }
 
             // Fail-closed re-check right before spawning command.

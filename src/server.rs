@@ -172,23 +172,25 @@ fn handle_request(state: Arc<AppState>, mut req: Request) {
             .unwrap_or_else(|| json!({}));
 
         let fc = state.frame_calls.load(Ordering::Relaxed);
-        if name != "screen.frame" || fc % 100 == 0 {
-            let preview: String = args.to_string().chars().take(160).collect();
-            state.log(format!("Tool call: {} {}", name, preview));
-        }
+        let log_this = name != "screen.frame" || fc % 100 == 0;
 
         match call_tool(&state, &name, &args) {
-            Ok(result) => respond_json(req, 200, json!({ "tool": name, "result": result })),
+            Ok(result) => {
+                if log_this {
+                    state.log(format!("{} ok", name));
+                }
+                respond_json(req, 200, json!({ "tool": name, "result": result }))
+            }
             Err(ToolError::Permission(msg)) => {
-                state.log(format!("403 {}: {}", name, msg));
+                state.log(format!("{} denied", name));
                 respond_json(req, 403, json!({ "error": msg }))
             }
             Err(ToolError::BadRequest(msg)) => {
-                state.log(format!("Error {}: {}", name, msg));
+                state.log(format!("{} error", name));
                 respond_json(req, 500, json!({ "error": msg }))
             }
             Err(ToolError::Internal(msg)) => {
-                state.log(format!("Error {}: {}", name, msg));
+                state.log(format!("{} error", name));
                 respond_json(req, 500, json!({ "error": msg }))
             }
         }

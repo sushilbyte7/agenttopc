@@ -1682,8 +1682,11 @@ pub fn create_pill_window(state: Arc<AppState>) -> HWND {
         );
         if !hwnd.is_null() {
             // Exclude notch from all screen captures / live stream frames.
-            // (MUSE_PILL_CAPTURE_PROOF=1 is used only by local screenshot proof.)
-            if std::env::var("MUSE_PILL_CAPTURE_PROOF").is_err() {
+            #[cfg(debug_assertions)]
+            let exclude = std::env::var("MUSE_PILL_CAPTURE_PROOF").is_err();
+            #[cfg(not(debug_assertions))]
+            let exclude = true;
+            if exclude {
                 SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE);
             }
             let dpi = GetDpiForWindow(hwnd);
