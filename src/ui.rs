@@ -839,7 +839,7 @@ fn enable_glass_blur(hwnd: HWND) {
                 let func: FnDwmSetAttr = std::mem::transmute(proc);
                 let dark: i32 = 1;
                 let round: i32 = 2; // DWMWCP_ROUND
-                let border_col: u32 = BG_HEX_BGR;
+                let border_col: u32 = 0xFFFF_FFFE; // DWMWA_COLOR_NONE (suppress Windows active/inactive border)
                 let caption_col: u32 = BG_HEX_BGR;
                 let text_col: u32 = TEXT_HEX_BGR;
                 let acrylic: i32 = 3; // DWMSBT_TRANSIENTWINDOW
@@ -3587,6 +3587,8 @@ unsafe extern "system" fn wndproc(
     lparam: LPARAM,
 ) -> LRESULT {
     match msg {
+        0x0085 /* WM_NCPAINT */ => 0,
+        0x0086 /* WM_NCACTIVATE */ => 1, // prevent DefWindowProcW from painting classic white frame on focus loss
         WM_NCCALCSIZE => {
             if wparam != 0 && IsZoomed(hwnd) != 0 {
                 // Clamp maximized frameless window strictly to work area (no taskbar overlap / edge clipping!)
