@@ -2830,8 +2830,8 @@ fn render_dashboard(ctx: &mut UiCtx) -> Option<Pixmap> {
         ctx.hits.push(HitRect { id: HitId::PageScrollbar, x: tx - 4.0 * s, y: ty, w: sw + 8.0 * s, h: th });
     }
 
-    // Subtle outer hairline border around window
-    stroke_rrect(&mut pm, 0.5, 0.5, wf - 1.0, hf - 1.0, 10.0 * s, 1.0, CARD_BORDER);
+    // Outer window edge matches window background (#050607) so no grey hairline shows
+    stroke_rrect(&mut pm, 0.0, 0.0, wf, hf, 10.0 * s, 2.0, (5, 6, 7, 255));
 
     // Hover tooltips for Copy & Eye icon buttons!
     if !ctx.power_modal_open && !ctx.whats_new_modal_open {
