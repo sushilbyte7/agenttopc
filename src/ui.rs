@@ -472,6 +472,7 @@ enum HitId {
     StartStopBridge,
     CopyCodeIcon,
     ToggleRevealCode,
+    ToggleRevealAddrs,
     Regenerate,
     CopyConnectInfo,
     PauseResume,
@@ -528,6 +529,7 @@ struct UiCtx {
     win_h: i32,
     active_page: Page,
     code_revealed: bool,
+    addrs_revealed: bool,
     code_copied_at: Option<Instant>,
     plug: PlugConnectAnim,
     page_scroll: f32,
@@ -2088,18 +2090,54 @@ fn render_page_content(ctx: &mut UiCtx, cw: u32, ch: u32, s: f32, main_x_abs: f3
                     local_addr = Some(format!("http://{}:{}", ip, port));
                 }
             }
-            let l_val = local_addr.unwrap_or_else(|| "Not detected".to_string());
-            let t_val = ts_addr.unwrap_or_else(|| "Not connected".to_string());
+            let (l_disp, l_font, l_track) = if ctx.addrs_revealed {
+                (local_addr.unwrap_or_else(|| "Not detected".to_string()), 1, 0.0)
+            } else if local_addr.is_some() {
+                ("**************".to_string(), 0, 1.5 * s)
+            } else {
+                ("Not detected".to_string(), 1, 0.0)
+            };
+            let (t_disp, t_font, t_track) = if ctx.addrs_revealed {
+                (ts_addr.unwrap_or_else(|| "Not connected".to_string()), 1, 0.0)
+            } else if ts_addr.is_some() {
+                ("**************".to_string(), 0, 1.5 * s)
+            } else {
+                ("Not connected".to_string(), 1, 0.0)
+            };
             draw_text(&mut pm, &ctx.fonts, &mut ctx.glyph_cache, 1, 11.5 * s, cp, y + 103.0 * s, "Local", TEXT_MUTED, 0.0, None);
-            draw_text(&mut pm, &ctx.fonts, &mut ctx.glyph_cache, 1, 11.5 * s, cp + 68.0 * s, y + 103.0 * s, &l_val, TEXT_MUTED, 0.0, None);
+            draw_text(&mut pm, &ctx.fonts, &mut ctx.glyph_cache, l_font, 11.5 * s, cp + 68.0 * s, y + 103.0 * s, &l_disp, TEXT_MUTED, l_track, None);
             draw_text(&mut pm, &ctx.fonts, &mut ctx.glyph_cache, 1, 11.5 * s, cp, y + 122.0 * s, "Tailscale", TEXT_MUTED, 0.0, None);
-            draw_text(&mut pm, &ctx.fonts, &mut ctx.glyph_cache, 1, 11.5 * s, cp + 68.0 * s, y + 122.0 * s, &t_val, TEXT_MUTED, 0.0, None);
+            draw_text(&mut pm, &ctx.fonts, &mut ctx.glyph_cache, t_font, 11.5 * s, cp + 68.0 * s, y + 122.0 * s, &t_disp, TEXT_MUTED, t_track, None);
 
-            // Small "Connect info" button with copy icon on right
+            // Small "Connect info" button with copy icon on right, plus eye toggle for both addresses
             let ci_w = 122.0 * s;
             let ci_h = 34.0 * s;
             let ci_x = cp + cw_in - ci_w;
             let ci_y = y + 92.0 * s;
+            let a_ey_sz = ci_h;
+            let a_ey_x = ci_x - 8.0 * s - a_ey_sz;
+            let (h_ae, p_ae) = get_hit_anim(ctx, HitId::ToggleRevealAddrs);
+            let ae_sc = (1.0 - PRESS_SHRINK * p_ae).clamp(0.92, 1.02);
+            let ae_bg = lerp_col(lerp_col(SECONDARY, SECONDARY_HOVER, h_ae), SECONDARY_PRESS, p_ae);
+            let aex_r = a_ey_x + a_ey_sz * (1.0 - ae_sc) * 0.5;
+            let aey_r = ci_y + a_ey_sz * (1.0 - ae_sc) * 0.5;
+            render_card(&mut pm, aex_r, aey_r, a_ey_sz * ae_sc, a_ey_sz * ae_sc, 10.0 * s * ae_sc, ae_bg, SECONDARY_BORDER);
+            draw_icon_eye(
+                &mut pm,
+                a_ey_x + a_ey_sz * 0.5,
+                ci_y + a_ey_sz * 0.5,
+                16.0 * s * ae_sc,
+                ctx.addrs_revealed,
+                if ctx.addrs_revealed { MINT } else { TEXT_PRIMARY },
+                1.4 * s,
+            );
+            page_hits.push(HitRect {
+                id: HitId::ToggleRevealAddrs,
+                x: a_ey_x,
+                y: ci_y,
+                w: a_ey_sz,
+                h: a_ey_sz,
+            });
             let (h_ci, p_ci) = get_hit_anim(ctx, HitId::CopyConnectInfo);
             let ci_sc = (1.0 - PRESS_SHRINK * p_ci).clamp(0.92, 1.02);
             let ci_bg = lerp_col(lerp_col(SECONDARY, SECONDARY_HOVER, h_ci), SECONDARY_PRESS, p_ci);
@@ -2844,6 +2882,13 @@ fn render_dashboard(ctx: &mut UiCtx) -> Option<Pixmap> {
                     Some("Show code")
                 }
             }
+            Some(HitId::ToggleRevealAddrs) => {
+                if ctx.addrs_revealed {
+                    Some("Hide addresses")
+                } else {
+                    Some("Show addresses")
+                }
+            }
             _ => None,
         };
         let show_tip = tip_txt.is_some()
@@ -3178,6 +3223,9 @@ fn handle_click(hwnd: HWND, ctx: &mut UiCtx, id: HitId) {
         }
         HitId::ToggleRevealCode => {
             ctx.code_revealed = !ctx.code_revealed;
+        }
+        HitId::ToggleRevealAddrs => {
+            ctx.addrs_revealed = !ctx.addrs_revealed;
         }
         HitId::Regenerate => {
             ctx.state.regenerate_code();
@@ -3749,7 +3797,7 @@ unsafe extern "system" fn wndproc(
                                     active = true;
                                 } else if matches!(
                                     ctx.hovered,
-                                    Some(HitId::CopyCodeIcon | HitId::ToggleRevealCode)
+                                    Some(HitId::CopyCodeIcon | HitId::ToggleRevealCode | HitId::ToggleRevealAddrs)
                                 ) {
                                     need_repaint = true;
                                 }
@@ -4134,6 +4182,7 @@ unsafe extern "system" fn wndproc(
             if let Some(m) = UI_STATE.get() {
                 if let Ok(mut g) = m.lock() {
                     if let Some(ctx) = g.as_mut() {
+                        ctx.addrs_revealed = false;
                         stop_anim_timer(hwnd, ctx);
                         if !ctx.hbm.is_null() {
                             DeleteObject(ctx.hbm as _);
@@ -4261,6 +4310,7 @@ pub fn create_dashboard_window(state: Arc<AppState>) -> HWND {
         win_h: init_h,
         active_page: Page::General,
         code_revealed: false, // Masked ****** by default
+        addrs_revealed: false, // Masked by default on every open
         code_copied_at: None,
         plug: PlugConnectAnim::new(state.server_running.load(Ordering::SeqCst)),
         page_scroll: 0.0,
