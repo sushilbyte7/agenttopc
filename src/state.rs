@@ -146,12 +146,17 @@ pub struct AppState {
     pub available_update: Mutex<Option<UpdateInfo>>,
     pub whats_new: Mutex<WhatsNewState>,
     pub cached_release_notes: Mutex<Option<ReleaseNotes>>,
+    /// True if launched silently with Windows (--autostart/--tray) and dashboard hasn't opened yet.
+    pub started_hidden: AtomicBool,
+    /// Live action label shown on the notch in Visible mode (cleared after brief hold).
+    pub current_action: Mutex<Option<(String, Instant)>>,
 }
 
 pub const WM_APP_REFRESH: u32 = 0x8000 + 42;
 pub const WM_APP_BORDER_SYNC: u32 = 0x8000 + 43;
 pub const WM_APP_PILL_SYNC: u32 = 0x8000 + 44;
 pub const WM_APP_LOG_FLUSH: u32 = 0x8000 + 45;
+pub const WM_APP_SHOW_UPDATE: u32 = 0x8000 + 46;
 
 impl AppState {
     pub fn new() -> Arc<Self> {
@@ -188,7 +193,32 @@ impl AppState {
             available_update: Mutex::new(None),
             whats_new: Mutex::new(WhatsNewState::Idle),
             cached_release_notes: Mutex::new(None),
+            started_hidden: AtomicBool::new(false),
+            current_action: Mutex::new(None),
         })
+    }
+
+    pub fn is_visible_mode(&self) -> bool {
+        self.cfg.lock().unwrap().visible_mode
+    }
+
+    pub fn set_action(&self, label: impl Into<String>) {
+        if !self.is_visible_mode() {
+            return;
+        }
+        *self.current_action.lock().unwrap() = Some((label.into(), Instant::now()));
+        self.notify_pill();
+    }
+
+    pub fn finish_action(&self) {
+        if !self.is_visible_mode() {
+            return;
+        }
+        // Reset timestamp so notch keeps the plain-word label readable briefly before reverting.
+        if let Some(slot) = self.current_action.lock().unwrap().as_mut() {
+            slot.1 = Instant::now();
+        }
+        self.notify_pill();
     }
 
     pub fn log(&self, msg: impl AsRef<str>) {

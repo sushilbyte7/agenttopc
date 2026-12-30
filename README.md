@@ -87,7 +87,13 @@ control my PC only with my permission. Please set this up with me:
    I want for this task.
 5. Ask me for the connect info from the General page (Connect info
    button). I will pass the pairing code securely, never in public chat.
-6. After connecting, confirm what you can access and remind me I can
+6. Fast path while connected: use paste for text >20 chars (not type);
+   batch multiple reversible steps in one call (never batch terminal
+   commands, delete, overwrite, install/uninstall, settings, or passwords);
+   prefer keyboard shortcuts over menu clicks; pass returnFrame:true to get
+   a screenshot with actions; pass expectTitle or expectProcess on
+   type/click for safety.
+7. After connecting, confirm what you can access and remind me I can
    click Pause, Emergency disconnect, or press Ctrl+Alt+K anytime.
 
 Keep instructions short and simple, one step at a time, and never ask
@@ -222,6 +228,18 @@ emergency stop, or open the dashboard. Closing the dashboard with **×** hides i
 the system tray — double-click the tray icon (or the app icon) to reopen it.
 Opening the app twice never creates a second copy; the existing window comes
 to the front.
+
+---
+
+## For AI agents
+
+When connected to AgentToPC, follow these rules to stay fast and safe:
+
+- **Paste vs type:** For text longer than ~20 characters use paste (`screen.type_fast` / `screen.paste_text`), not `screen.type`. Typing long text is slow and can garble characters.
+- **Batch safely:** Batch multiple reversible steps in one `screen.actions` call instead of one call per step. Never batch terminal commands, delete, overwrite, install/uninstall, settings changes, or passwords — do those one at a time and check the result.
+- **Keyboard shortcuts:** Prefer keyboard shortcuts (`Ctrl+T`, `Ctrl+L`, `Ctrl+S`, `Alt+Tab`) over clicking through menus.
+- **Return frame inline:** Pass `returnFrame:true` to action tools to get a screenshot with the result instead of making a separate screenshot call.
+- **Window safety guard:** Pass `expectTitle` or `expectProcess` on `type`/`click` actions so the action fails safely if the wrong window is in front.
 
 ---
 

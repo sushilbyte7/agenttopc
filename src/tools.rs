@@ -57,31 +57,31 @@ pub fn tools_list() -> Value {
         {"name": "screen.cursor_move", "permission": "screen_control",
          "description": "Move mouse to normalized {x,y} 0.0-1.0 (no click)."},
         {"name": "screen.tap", "permission": "screen_control",
-         "description": "Mouse click at normalized {x,y}. Optional {button:'right'}."},
+         "description": "Mouse click at normalized {x,y}. Optional {button:'right'}. Pass returnFrame:true to get a screenshot with the result instead of a separate screenshot call. Pass expectTitle or expectProcess so the action fails safely if the wrong window is in front."},
         {"name": "screen.long_press", "permission": "screen_control",
-         "description": "Mouse press-and-hold at {x,y}, optional {durationMs} default 600."},
+         "description": "Mouse press-and-hold at {x,y}, optional {durationMs} default 600. Pass returnFrame:true to get a screenshot with the result instead of a separate screenshot call."},
         {"name": "screen.swipe", "permission": "screen_control",
-         "description": "Mouse drag {x1,y1,x2,y2,durationMs} (scroll by dragging scrollbar / select text)."},
+         "description": "Mouse drag {x1,y1,x2,y2,durationMs} (scroll by dragging scrollbar / select text). Pass returnFrame:true to get a screenshot with the result instead of a separate screenshot call."},
         {"name": "screen.type", "permission": "screen_control",
-         "description": "Type text with the keyboard (unicode). Args: {text}. Desktop-only tool."},
+         "description": "Type text with the keyboard (unicode). Args: {text}. For text longer than ~20 characters use paste, not type. Typing long text is slow and can garble characters. Pass expectTitle or expectProcess so the action fails safely if the wrong window is in front. Pass returnFrame:true to get a screenshot with the result instead of a separate screenshot call."},
         {"name": "screen.key", "permission": "screen_control",
-         "description": "Press a key or combo: 'enter','esc','tab','ctrl+c','alt+tab','win+d', arrows, F1-F12."},
+         "description": "Press a key or combo: 'enter','esc','tab','ctrl+c','alt+tab','win+d', arrows, F1-F12. Prefer keyboard shortcuts (Ctrl+T, Ctrl+L, Ctrl+S, Alt+Tab) over clicking through menus. Pass returnFrame:true to get a screenshot with the result instead of a separate screenshot call."},
         {"name": "screen.back", "permission": "screen_control",
          "description": "Back navigation (Alt+Left)."},
         {"name": "screen.home", "permission": "screen_control",
          "description": "Show desktop (Win+D)."},
         {"name": "screen.click", "permission": "screen_control",
-         "description": "Atomic move+settle+click {x,y,button:left|right|middle,double:bool,settleMs}. Returns actual cursor pixel coords + foreground window."},
+         "description": "Atomic move+settle+click {x,y,button:left|right|middle,double:bool,settleMs}. Returns actual cursor pixel coords + foreground window. Pass returnFrame:true to get a screenshot with the result instead of a separate screenshot call. Pass expectTitle or expectProcess so the action fails safely if the wrong window is in front."},
         {"name": "screen.click_verify", "permission": "screen_control",
-         "description": "Click {x,y,...} then hash a region around the point before/after: returns changed bool + foreground before/after."},
+         "description": "Click {x,y,...} then hash a region around the point before/after: returns changed bool + foreground before/after. Pass returnFrame:true to get a screenshot with the result instead of a separate screenshot call. Pass expectTitle or expectProcess so the action fails safely if the wrong window is in front."},
         {"name": "screen.type_fast", "permission": "screen_control",
-         "description": "Paste text instantly via clipboard Ctrl+V {text,restoreClipboard:true}. Falls back to typing if clipboard busy."},
+         "description": "Paste text instantly via clipboard Ctrl+V {text,restoreClipboard:true}. For text longer than ~20 characters use paste, not type. Typing long text is slow and can garble characters. Pass expectTitle or expectProcess so the action fails safely if the wrong window is in front. Pass returnFrame:true to get a screenshot with the result instead of a separate screenshot call."},
         {"name": "screen.paste_text", "permission": "screen_control",
-         "description": "Alias of screen.type_fast."},
+         "description": "Alias of screen.type_fast. For text longer than ~20 characters use paste, not type. Typing long text is slow and can garble characters."},
         {"name": "screen.scroll", "permission": "screen_control",
-         "description": "Mouse wheel at {x,y,dy} (dy>0 down, 120=one notch, e.g. 600)."},
+         "description": "Mouse wheel at {x,y,dy} (dy>0 down, 120=one notch, e.g. 600). Pass returnFrame:true to get a screenshot with the result instead of a separate screenshot call."},
         {"name": "screen.actions", "permission": "screen_control",
-         "description": "BATCH: {actions:[{type:click|tap|move|key|type|paste|wait|swipe|scroll|long_press, ...}], stopOnError:true} executed server-side in ONE call. Max 50 steps."}
+         "description": "BATCH: {actions:[{type:click|tap|move|key|type|paste|wait|swipe|scroll|long_press, ...}], stopOnError:true} executed server-side in ONE call. Max 50 steps. Batch multiple reversible steps in one call instead of one call per step. Never batch terminal commands, delete, overwrite, install/uninstall, settings changes or passwords — do those one at a time and check the result. Pass returnFrame:true to get a screenshot with the result instead of a separate screenshot call."}
     ])
 }
 
@@ -550,8 +550,99 @@ fn run_one_action(state: &AppState, step: &Value) -> Result<(), (ToolError, Opti
     Ok(())
 }
 
+fn describe_action(name: &str, args: &Value) -> Option<String> {
+    let label = match name {
+        "shell.exec" => "Running command".to_string(),
+        "apps.open" => {
+            let n = args
+                .get("name")
+                .and_then(|v| v.as_str())
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+                .or_else(|| {
+                    args.get("path")
+                        .and_then(|v| v.as_str())
+                        .and_then(|p| Path::new(p).file_stem().and_then(|s| s.to_str()))
+                })
+                .unwrap_or("app");
+            let short: String = n.chars().take(18).collect();
+            format!("Opening {}", short)
+        }
+        "apps.list" => "Listing apps".to_string(),
+        "files.list" => "Listing files".to_string(),
+        "files.read" => "Reading file".to_string(),
+        "files.write" => "Writing file".to_string(),
+        "files.mkdir" => "Creating folder".to_string(),
+        "screen.type_fast" | "screen.paste_text" => "Pasting text".to_string(),
+        "screen.type" => {
+            if get_str(args, "text").chars().count() > 20 {
+                "Pasting text".to_string()
+            } else {
+                "Typing text".to_string()
+            }
+        }
+        "screen.key" => {
+            let k: String = get_str(args, "key").chars().take(14).collect();
+            if k.is_empty() {
+                "Pressing key".to_string()
+            } else {
+                format!("Pressing {}", k)
+            }
+        }
+        "screen.click" | "screen.click_verify" | "screen.tap" => "Clicking screen".to_string(),
+        "screen.long_press" => "Holding click".to_string(),
+        "screen.swipe" => "Dragging screen".to_string(),
+        "screen.scroll" => "Scrolling".to_string(),
+        "screen.actions" => "Running batch".to_string(),
+        "screen.screenshot" => "Taking screenshot".to_string(),
+        "screen.back" => "Going back".to_string(),
+        "screen.home" => "Showing desktop".to_string(),
+        "device.info" => "Reading PC info".to_string(),
+        "device.shutdown" => "Scheduling shutdown".to_string(),
+        "device.shutdown_cancel" => "Cancelling shutdown".to_string(),
+        _ => return None,
+    };
+    Some(label)
+}
+
+fn read_file_capped(path: &Path, cap: usize) -> (Vec<u8>, usize) {
+    let Ok(f) = fs::File::open(path) else {
+        return (Vec::new(), 0);
+    };
+    read_pipe_capped(f, cap)
+}
+
+fn escape_cmd_echo(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '^' | '&' | '|' | '<' | '>' | '%' => {
+                out.push('^');
+                out.push(ch);
+            }
+            '\r' | '\n' => out.push(' '),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
 pub fn call_tool(state: &Arc<AppState>, name: &str, args: &Value) -> Result<Value, ToolError> {
-    let mut result = call_tool_impl(state, name, args)?;
+    let visible = state.is_visible_mode();
+    let action_label = if visible {
+        describe_action(name, args)
+    } else {
+        None
+    };
+    if let Some(ref lbl) = action_label {
+        state.set_action(lbl.clone());
+        state.log(lbl.clone());
+    }
+    let res = call_tool_impl(state, name, args);
+    if action_label.is_some() {
+        state.finish_action();
+    }
+    let mut result = res?;
     if name.starts_with("screen.") {
         if let Some(obj) = result.as_object_mut() {
             obj.entry("foreground")
@@ -730,10 +821,93 @@ fn call_tool_impl(state: &Arc<AppState>, name: &str, args: &Value) -> Result<Val
             let timeout_s = get_i64(args, "timeoutSeconds", 30).clamp(1, 120) as u64;
             let folder = state.approved_folder();
             let preview: String = command.chars().take(300).collect();
-            state.log(format!("shell.exec (timeout {}s): {}", timeout_s, preview));
+            if !state.is_visible_mode() {
+                state.log(format!("shell.exec (timeout {}s): {}", timeout_s, preview));
+            }
 
             // Fail-closed re-check right before spawning command.
             ensure_allowed(state, "shell")?;
+            const CAP_BYTES: usize = 20_000;
+            let visible = state.is_visible_mode();
+            if visible {
+                // Visible mode: open a real visible CMD window so the user sees the command and output.
+                const CREATE_NEW_CONSOLE: u32 = 0x0000_0010;
+                let stamp = format!(
+                    "{}_{}",
+                    std::process::id(),
+                    state.start_instant.elapsed().as_nanos()
+                );
+                let tmp = std::env::temp_dir();
+                let bat_path = tmp.join(format!("agenttopc_cmd_{}.cmd", stamp));
+                let out_path = tmp.join(format!("agenttopc_out_{}.tmp", stamp));
+                let err_path = tmp.join(format!("agenttopc_err_{}.tmp", stamp));
+                let script = format!(
+                    "@echo off\r\ntitle AgentToPC - Running command\r\necho ^> {}\r\necho.\r\n({}) >\"{}\" 2>\"{}\"\r\nset \"RC=%ERRORLEVEL%\"\r\nif exist \"{}\" type \"{}\"\r\nif exist \"{}\" type \"{}\"\r\nexit /b %RC%\r\n",
+                    escape_cmd_echo(&preview),
+                    command,
+                    out_path.to_string_lossy(),
+                    err_path.to_string_lossy(),
+                    out_path.to_string_lossy(),
+                    out_path.to_string_lossy(),
+                    err_path.to_string_lossy(),
+                    err_path.to_string_lossy(),
+                );
+                fs::write(&bat_path, script).map_err(|e| ToolError::Internal(e.to_string()))?;
+
+                let mut child = Command::new("cmd.exe")
+                    .args(["/C", &bat_path.to_string_lossy()])
+                    .current_dir(&folder)
+                    .creation_flags(CREATE_NEW_CONSOLE)
+                    .spawn()
+                    .map_err(|e| {
+                        let _ = fs::remove_file(&bat_path);
+                        ToolError::Internal(e.to_string())
+                    })?;
+
+                let pid = child.id();
+                let deadline = Instant::now() + Duration::from_secs(timeout_s);
+                let mut timed_out = false;
+                let exit_code = loop {
+                    match child.try_wait() {
+                        Ok(Some(status)) => break status.code(),
+                        Ok(None) => {
+                            if Instant::now() >= deadline {
+                                timed_out = true;
+                                let _ = Command::new("taskkill")
+                                    .args(["/PID", &pid.to_string(), "/T", "/F"])
+                                    .creation_flags(0x0800_0000)
+                                    .output();
+                                let _ = child.kill();
+                                let _ = child.wait();
+                                break None;
+                            }
+                            thread::sleep(Duration::from_millis(25));
+                        }
+                        Err(_) => break None,
+                    }
+                };
+                let (raw_out, orig_out_bytes) = read_file_capped(&out_path, CAP_BYTES);
+                let (raw_err, orig_err_bytes) = read_file_capped(&err_path, CAP_BYTES);
+                let _ = fs::remove_file(&bat_path);
+                let _ = fs::remove_file(&out_path);
+                let _ = fs::remove_file(&err_path);
+                let (stdout, stdout_trunc) =
+                    format_capped_output(&raw_out, orig_out_bytes, CAP_BYTES);
+                let (stderr, stderr_trunc) =
+                    format_capped_output(&raw_err, orig_err_bytes, CAP_BYTES);
+                return Ok(json!({
+                    "exitCode": exit_code,
+                    "timedOut": timed_out,
+                    "cwd": folder,
+                    "stdout": stdout,
+                    "stderr": stderr,
+                    "stdoutTruncated": stdout_trunc,
+                    "stderrTruncated": stderr_trunc,
+                    "stdoutBytes": orig_out_bytes,
+                    "stderrBytes": orig_err_bytes
+                }));
+            }
+
             let mut child = Command::new("cmd.exe")
                 .args(["/C", &command])
                 .current_dir(&folder)
@@ -744,7 +918,6 @@ fn call_tool_impl(state: &Arc<AppState>, name: &str, args: &Value) -> Result<Val
                 .map_err(|e| ToolError::Internal(e.to_string()))?;
 
             // Drain stdout/stderr concurrently on reader threads so pipes never deadlock at >64 KB.
-            const CAP_BYTES: usize = 20_000;
             let pid = child.id();
             let out_handle = child
                 .stdout

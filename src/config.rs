@@ -90,6 +90,9 @@ pub struct Config {
     /// Saved horizontal position ratio (0.0 = left, 0.5 = center, 1.0 = right) for the top notch.
     #[serde(default = "default_notch_x")]
     pub notch_x: f32,
+    /// Operation mode: false = Stealth (default, Recommended), true = Visible.
+    #[serde(default)]
+    pub visible_mode: bool,
     /// Preserve any unknown non-legacy keys from Python config without error.
     #[serde(flatten)]
     pub extra: HashMap<String, Value>,
@@ -158,6 +161,7 @@ impl Default for Config {
             autostart_bridge: false,
             check_updates: true,
             notch_x: default_notch_x(),
+            visible_mode: false,
             extra: HashMap::new(),
         }
     }
@@ -348,7 +352,7 @@ pub fn ensure_windows_autostart(enabled: bool) -> Result<String, String> {
                 .map_err(|e| e.to_string())?
                 .to_string_lossy()
                 .to_string();
-            let cmd = format!("\"{}\"", exe);
+            let cmd = format!("\"{}\" --autostart", exe);
             let cmd_w = wide(&cmd);
             let bytes = (cmd_w.len() * 2) as u32;
             let rc2 = RegSetValueExW(

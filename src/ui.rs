@@ -2,7 +2,9 @@ use crate::config::{
     default_approved_folder, ensure_windows_autostart, save_config, APP_NAME, VERSION,
 };
 use crate::server::{start_server, stop_server};
-use crate::state::{AppState, UpdateStatus, WhatsNewState, WM_APP_LOG_FLUSH, WM_APP_REFRESH};
+use crate::state::{
+    AppState, UpdateStatus, WhatsNewState, WM_APP_LOG_FLUSH, WM_APP_REFRESH, WM_APP_SHOW_UPDATE,
+};
 use crate::updater;
 use crate::win32::{clipboard_set_text, pick_folder, screen_size, shell_open, wide};
 use fontdue::{Font, FontSettings};
@@ -473,6 +475,8 @@ enum HitId {
     Regenerate,
     CopyConnectInfo,
     PauseResume,
+    ModeStealth,
+    ModeVisible,
     Autostart,
     ToggleLog,
     LogScrollbar,
@@ -554,6 +558,8 @@ struct UiCtx {
     icon_big: HICON,
     icon_small: HICON,
     icon_sidebar: HICON,
+    icon_tray_on: HICON,
+    icon_tray_off: HICON,
     tray_added: bool,
     hdc_mem: *mut core::ffi::c_void,
     hbm: *mut core::ffi::c_void,
@@ -742,6 +748,62 @@ fn load_icon_from_ico_bytes(ico: &[u8], target_px: i32) -> HICON {
             target_px,
             LR_DEFAULTCOLOR,
         )
+    }
+}
+
+/// Builds a crisp 32x32 tray icon featuring the AgentToPC interlocking mark
+/// with a subtle bottom-right status dot (mint = Connected, grey = Disconnected).
+fn create_tray_state_icon(connected: bool) -> HICON {
+    use windows_sys::Win32::Graphics::Gdi::{CreateBitmap, DeleteObject};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{CreateIconIndirect, ICONINFO};
+
+    let sz = 32usize;
+    let mut pm = Pixmap::new(sz as u32, sz as u32).unwrap();
+    // Solid black rounded squircle background
+    fill_rrect(&mut pm, 0.0, 0.0, 32.0, 32.0, 6.8, (0, 0, 0, 255));
+    // Two interlocking white frames (top-left & bottom-right)
+    stroke_rrect(&mut pm, 4.5, 4.5, 13.5, 13.5, 2.5, 2.4, (255, 255, 255, 255));
+    stroke_rrect(&mut pm, 13.5, 13.5, 13.5, 13.5, 2.5, 4.2, (0, 0, 0, 255));
+    stroke_rrect(&mut pm, 13.5, 13.5, 13.5, 13.5, 2.5, 2.4, (255, 255, 255, 255));
+    // Bottom-left over-crossing: A over B
+    fill_rect(&mut pm, 11.2, 16.0, 4.8, 3.8, (255, 255, 255, 255));
+    // Status dot badge at bottom-right (black ring + mint/grey dot)
+    let dot_col = if connected {
+        (126, 226, 184, 255) // mint #7ee2b8
+    } else {
+        (138, 141, 145, 255) // grey #8a8d91
+    };
+    fill_rrect(&mut pm, 19.0, 19.0, 13.0, 13.0, 6.5, (0, 0, 0, 255));
+    fill_rrect(&mut pm, 21.0, 21.0, 9.0, 9.0, 4.5, dot_col);
+
+    // Convert RGBA -> top-down BGRA bitmap + empty AND mask
+    let mut bgra = vec![0u8; sz * sz * 4];
+    let src = pm.data();
+    for i in 0..(sz * sz) {
+        bgra[i * 4] = src[i * 4 + 2];
+        bgra[i * 4 + 1] = src[i * 4 + 1];
+        bgra[i * 4 + 2] = src[i * 4];
+        bgra[i * 4 + 3] = src[i * 4 + 3];
+    }
+    let mask_bytes = vec![0u8; (sz * sz) / 8];
+    unsafe {
+        let hbm_color = CreateBitmap(sz as i32, sz as i32, 1, 32, bgra.as_ptr() as _);
+        let hbm_mask = CreateBitmap(sz as i32, sz as i32, 1, 1, mask_bytes.as_ptr() as _);
+        let ii = ICONINFO {
+            fIcon: 1,
+            xHotspot: 0,
+            yHotspot: 0,
+            hbmMask: hbm_mask,
+            hbmColor: hbm_color,
+        };
+        let icon = CreateIconIndirect(&ii);
+        if !hbm_color.is_null() {
+            DeleteObject(hbm_color as _);
+        }
+        if !hbm_mask.is_null() {
+            DeleteObject(hbm_mask as _);
+        }
+        icon
     }
 }
 
@@ -1868,10 +1930,10 @@ fn render_page_content(ctx: &mut UiCtx, cw: u32, ch: u32, s: f32, main_x_abs: f3
             );
             y += 56.0 * s;
 
-            // --- Pairing code card (exact design layout) ---
+            // --- Pairing code card (compact to fit Mode switch cleanly at 760x534) ---
             let ips = ctx.state.cached_ips.lock().unwrap().clone();
             let port = ctx.state.cfg.lock().unwrap().port;
-            let card_h = 148.0 * s;
+            let card_h = 138.0 * s;
             render_card(&mut pm, pad_x, y, iw, card_h, 14.0 * s, CARD_BG, CARD_BORDER);
             let cp = pad_x + 18.0 * s;
             let cw_in = iw - 36.0 * s;
@@ -1883,7 +1945,7 @@ fn render_page_content(ctx: &mut UiCtx, cw: u32, ch: u32, s: f32, main_x_abs: f3
                 1,
                 11.5 * s,
                 cp,
-                y + 23.0 * s,
+                y + 21.0 * s,
                 "Pairing code",
                 TEXT_MUTED,
                 0.0,
@@ -1904,7 +1966,7 @@ fn render_page_content(ctx: &mut UiCtx, cw: u32, ch: u32, s: f32, main_x_abs: f3
                 0,
                 30.0 * s,
                 cp,
-                y + 66.0 * s,
+                y + 62.0 * s,
                 &code_disp,
                 TEXT_PRIMARY,
                 5.0 * s,
@@ -1919,7 +1981,7 @@ fn render_page_content(ctx: &mut UiCtx, cw: u32, ch: u32, s: f32, main_x_abs: f3
                     2,
                     11.5 * s,
                     cp + cw_lbl + 12.0 * s,
-                    y + 60.0 * s,
+                    y + 56.0 * s,
                     "Copied",
                     MINT,
                     0.0,
@@ -1927,8 +1989,8 @@ fn render_page_content(ctx: &mut UiCtx, cw: u32, ch: u32, s: f32, main_x_abs: f3
                 );
             }
 
-            let ic_sz = 38.0 * s;
-            let ic_y = y + 36.0 * s;
+            let ic_sz = 36.0 * s;
+            let ic_y = y + 32.0 * s;
             let regen_w = 104.0 * s;
             let regen_x = cp + cw_in - regen_w;
             let eye_x = regen_x - 8.0 * s - ic_sz;
@@ -2012,7 +2074,7 @@ fn render_page_content(ctx: &mut UiCtx, cw: u32, ch: u32, s: f32, main_x_abs: f3
             );
 
             // Divider
-            fill_rect(&mut pm, cp, y + 88.0 * s, cw_in, 1.0, CARD_BORDER);
+            fill_rect(&mut pm, cp, y + 81.0 * s, cw_in, 1.0, CARD_BORDER);
 
             // Local & Tailscale address lines
             let mut local_addr = None;
@@ -2028,16 +2090,16 @@ fn render_page_content(ctx: &mut UiCtx, cw: u32, ch: u32, s: f32, main_x_abs: f3
             }
             let l_val = local_addr.unwrap_or_else(|| "Not detected".to_string());
             let t_val = ts_addr.unwrap_or_else(|| "Not connected".to_string());
-            draw_text(&mut pm, &ctx.fonts, &mut ctx.glyph_cache, 1, 11.5 * s, cp, y + 111.0 * s, "Local", TEXT_MUTED, 0.0, None);
-            draw_text(&mut pm, &ctx.fonts, &mut ctx.glyph_cache, 1, 11.5 * s, cp + 68.0 * s, y + 111.0 * s, &l_val, TEXT_MUTED, 0.0, None);
-            draw_text(&mut pm, &ctx.fonts, &mut ctx.glyph_cache, 1, 11.5 * s, cp, y + 131.0 * s, "Tailscale", TEXT_MUTED, 0.0, None);
-            draw_text(&mut pm, &ctx.fonts, &mut ctx.glyph_cache, 1, 11.5 * s, cp + 68.0 * s, y + 131.0 * s, &t_val, TEXT_MUTED, 0.0, None);
+            draw_text(&mut pm, &ctx.fonts, &mut ctx.glyph_cache, 1, 11.5 * s, cp, y + 103.0 * s, "Local", TEXT_MUTED, 0.0, None);
+            draw_text(&mut pm, &ctx.fonts, &mut ctx.glyph_cache, 1, 11.5 * s, cp + 68.0 * s, y + 103.0 * s, &l_val, TEXT_MUTED, 0.0, None);
+            draw_text(&mut pm, &ctx.fonts, &mut ctx.glyph_cache, 1, 11.5 * s, cp, y + 122.0 * s, "Tailscale", TEXT_MUTED, 0.0, None);
+            draw_text(&mut pm, &ctx.fonts, &mut ctx.glyph_cache, 1, 11.5 * s, cp + 68.0 * s, y + 122.0 * s, &t_val, TEXT_MUTED, 0.0, None);
 
             // Small "Connect info" button with copy icon on right
             let ci_w = 122.0 * s;
             let ci_h = 34.0 * s;
             let ci_x = cp + cw_in - ci_w;
-            let ci_y = y + 101.0 * s;
+            let ci_y = y + 92.0 * s;
             let (h_ci, p_ci) = get_hit_anim(ctx, HitId::CopyConnectInfo);
             let ci_sc = (1.0 - PRESS_SHRINK * p_ci).clamp(0.92, 1.02);
             let ci_bg = lerp_col(lerp_col(SECONDARY, SECONDARY_HOVER, h_ci), SECONDARY_PRESS, p_ci);
@@ -2066,12 +2128,59 @@ fn render_page_content(ctx: &mut UiCtx, cw: u32, ch: u32, s: f32, main_x_abs: f3
                 h: ci_h,
             });
 
-            y += card_h + 10.0 * s;
+            y += card_h + 8.0 * s;
+
+            // --- Stealth / Visible mode selector (near top of General page) ---
+            let mode_h = 58.0 * s;
+            let mode_gap = 8.0 * s;
+            let opt_w = (iw - mode_gap) * 0.5;
+            let vis_on = ctx.state.is_visible_mode();
+
+            // Stealth option (default, Recommended)
+            let (h_st, _p_st) = get_hit_anim(ctx, HitId::ModeStealth);
+            let st_bg = if !vis_on {
+                NAV_SELECTED_BG
+            } else {
+                lerp_col(CARD_BG, CARD_HOVER, h_st)
+            };
+            let st_bdr = if !vis_on {
+                lerp_col(CARD_BORDER, MINT, 0.55)
+            } else {
+                CARD_BORDER
+            };
+            render_card(&mut pm, pad_x, y, opt_w, mode_h, 12.0 * s, st_bg, st_bdr);
+            let st_lbl_col = if !vis_on { MINT } else { TEXT_PRIMARY };
+            draw_text(&mut pm, &ctx.fonts, &mut ctx.glyph_cache, 2, 13.0 * s, pad_x + 14.0 * s, y + 23.0 * s, "Stealth", st_lbl_col, 0.0, None);
+            let st_w = measure_text(&ctx.fonts, &mut ctx.glyph_cache, 2, 13.0 * s, "Stealth", 0.0);
+            draw_text(&mut pm, &ctx.fonts, &mut ctx.glyph_cache, 1, 10.5 * s, pad_x + 20.0 * s + st_w, y + 22.5 * s, "Recommended", MINT, 0.0, None);
+            draw_text(&mut pm, &ctx.fonts, &mut ctx.glyph_cache, 1, 11.0 * s, pad_x + 14.0 * s, y + 42.0 * s, "Fast, works in background", TEXT_MUTED, 0.0, None);
+            page_hits.push(HitRect { id: HitId::ModeStealth, x: pad_x, y, w: opt_w, h: mode_h });
+
+            // Visible option
+            let vx = pad_x + opt_w + mode_gap;
+            let (h_vi, _p_vi) = get_hit_anim(ctx, HitId::ModeVisible);
+            let vi_bg = if vis_on {
+                NAV_SELECTED_BG
+            } else {
+                lerp_col(CARD_BG, CARD_HOVER, h_vi)
+            };
+            let vi_bdr = if vis_on {
+                lerp_col(CARD_BORDER, MINT, 0.55)
+            } else {
+                CARD_BORDER
+            };
+            render_card(&mut pm, vx, y, opt_w, mode_h, 12.0 * s, vi_bg, vi_bdr);
+            let vi_lbl_col = if vis_on { MINT } else { TEXT_PRIMARY };
+            draw_text(&mut pm, &ctx.fonts, &mut ctx.glyph_cache, 2, 13.0 * s, vx + 14.0 * s, y + 23.0 * s, "Visible", vi_lbl_col, 0.0, None);
+            draw_text(&mut pm, &ctx.fonts, &mut ctx.glyph_cache, 1, 11.0 * s, vx + 14.0 * s, y + 42.0 * s, "Fast, shows every action", TEXT_MUTED, 0.0, None);
+            page_hits.push(HitRect { id: HitId::ModeVisible, x: vx, y, w: opt_w, h: mode_h });
+
+            y += mode_h + 8.0 * s;
 
             // --- Screen sharing row ---
-            let sh_h = 62.0 * s;
+            let sh_h = 56.0 * s;
             render_card(&mut pm, pad_x, y, iw, sh_h, 14.0 * s, CARD_BG, CARD_BORDER);
-            draw_text(&mut pm, &ctx.fonts, &mut ctx.glyph_cache, 2, 13.5 * s, cp, y + 26.0 * s, "Screen sharing", TEXT_PRIMARY, 0.0, None);
+            draw_text(&mut pm, &ctx.fonts, &mut ctx.glyph_cache, 2, 13.5 * s, cp, y + 23.0 * s, "Screen sharing", TEXT_PRIMARY, 0.0, None);
             let (dot_col, st_sub, st_col) = if paused {
                 (PAUSED_GREY, "Paused", TEXT_MUTED)
             } else if sharing_on {
@@ -2079,8 +2188,8 @@ fn render_page_content(ctx: &mut UiCtx, cw: u32, ch: u32, s: f32, main_x_abs: f3
             } else {
                 (PAUSED_GREY, "Sharing off", TEXT_MUTED)
             };
-            fill_rrect(&mut pm, cp, y + 38.0 * s, 7.0 * s, 7.0 * s, 3.5 * s, dot_col);
-            draw_text(&mut pm, &ctx.fonts, &mut ctx.glyph_cache, 1, 11.5 * s, cp + 12.0 * s, y + 45.0 * s, st_sub, st_col, 0.0, None);
+            fill_rrect(&mut pm, cp, y + 34.0 * s, 7.0 * s, 7.0 * s, 3.5 * s, dot_col);
+            draw_text(&mut pm, &ctx.fonts, &mut ctx.glyph_cache, 1, 11.5 * s, cp + 12.0 * s, y + 41.0 * s, st_sub, st_col, 0.0, None);
             let pb_w = 108.0 * s;
             let (h_pr, p_pr) = get_hit_anim(ctx, HitId::PauseResume);
             draw_button(
@@ -2092,9 +2201,9 @@ fn render_page_content(ctx: &mut UiCtx, cw: u32, ch: u32, s: f32, main_x_abs: f3
                 p_pr,
                 HitId::PauseResume,
                 cp + cw_in - pb_w,
-                y + 13.0 * s,
+                y + 11.0 * s,
                 pb_w,
-                36.0 * s,
+                34.0 * s,
                 10.0 * s,
                 if paused { "Resume" } else { "Pause" },
                 12.5 * s,
@@ -2105,13 +2214,13 @@ fn render_page_content(ctx: &mut UiCtx, cw: u32, ch: u32, s: f32, main_x_abs: f3
                 if paused { Some(MINT) } else { Some(SECONDARY_BORDER) },
                 true,
             );
-            y += sh_h + 10.0 * s;
+            y += sh_h + 8.0 * s;
 
             // --- Start with Windows row ---
-            let au_h = 60.0 * s;
+            let au_h = 54.0 * s;
             render_card(&mut pm, pad_x, y, iw, au_h, 14.0 * s, CARD_BG, CARD_BORDER);
-            draw_text(&mut pm, &ctx.fonts, &mut ctx.glyph_cache, 2, 13.5 * s, cp, y + 25.0 * s, "Start with Windows", TEXT_PRIMARY, 0.0, None);
-            draw_text(&mut pm, &ctx.fonts, &mut ctx.glyph_cache, 1, 11.5 * s, cp, y + 44.0 * s, "Open in tray after sign-in", TEXT_MUTED, 0.0, None);
+            draw_text(&mut pm, &ctx.fonts, &mut ctx.glyph_cache, 2, 13.5 * s, cp, y + 23.0 * s, "Start with Windows", TEXT_PRIMARY, 0.0, None);
+            draw_text(&mut pm, &ctx.fonts, &mut ctx.glyph_cache, 1, 11.5 * s, cp, y + 40.0 * s, "Open in tray after sign-in", TEXT_MUTED, 0.0, None);
             let autostart = ctx.state.cfg.lock().unwrap().autostart_bridge;
             let t_auto = get_toggle_pos(ctx, HitId::Autostart, autostart);
             let (h_auto, p_auto) = get_hit_anim(ctx, HitId::Autostart);
@@ -2123,11 +2232,11 @@ fn render_page_content(ctx: &mut UiCtx, cw: u32, ch: u32, s: f32, main_x_abs: f3
                 p_auto,
                 HitId::Autostart,
                 cp + cw_in - 46.0 * s,
-                y + 17.0 * s,
+                y + 14.0 * s,
                 46.0 * s,
                 26.0 * s,
             );
-            y += au_h + 10.0 * s;
+            y += au_h + 8.0 * s;
 
             // --- Activity log card (collapsed by default!) ---
             let log_bar_h = 44.0 * s;
@@ -2170,10 +2279,10 @@ fn render_page_content(ctx: &mut UiCtx, cw: u32, ch: u32, s: f32, main_x_abs: f3
                     ctx.log_max_scroll = 0.0;
                 } else {
                     let total_h = logs.len() as f32 * line_h + 6.0 * s;
-                    let prev_max = ctx.log_max_scroll;
                     ctx.log_max_scroll = (total_h - lh).max(0.0);
-                    if ctx.log_scroll >= prev_max - 4.0 * s && !ctx.dragging_log_scroll {
-                        ctx.log_scroll = ctx.log_max_scroll;
+                    // Newest entries are rendered at top (iter().rev()), so keep scroll at 0 when near top.
+                    if ctx.log_scroll <= 4.0 * s && !ctx.dragging_log_scroll {
+                        ctx.log_scroll = 0.0;
                     }
                     ctx.log_scroll = ctx.log_scroll.clamp(0.0, ctx.log_max_scroll);
 
@@ -3058,6 +3167,7 @@ fn handle_click(hwnd: HWND, ctx: &mut UiCtx, id: HitId) {
             let now_running = ctx.state.server_running.load(Ordering::SeqCst);
             ctx.plug.set(now_running, is_reduced_motion());
             ensure_anim_timer(hwnd, ctx);
+            update_tray_tooltip(hwnd, ctx);
             ctx.state.notify_pill();
         }
         HitId::CopyCodeIcon => {
@@ -3085,6 +3195,13 @@ fn handle_click(hwnd: HWND, ctx: &mut UiCtx, id: HitId) {
                 lines.push(format!("http://{}:{}", ip, port));
             }
             lines.push("Header: X-Bridge-Token: <pairing code>".to_string());
+            lines.push(String::new());
+            lines.push("Fast path:".to_string());
+            lines.push("- Use paste (screen.type_fast) for text >20 chars, not type.".to_string());
+            lines.push("- Batch reversible steps in screen.actions; never batch shell, delete, overwrite, install, settings, or passwords.".to_string());
+            lines.push("- Prefer keyboard shortcuts (Ctrl+T, Ctrl+L, Ctrl+S, Alt+Tab) over clicking menus.".to_string());
+            lines.push("- Pass returnFrame:true on action tools instead of a separate screenshot call.".to_string());
+            lines.push("- Pass expectTitle or expectProcess on type/click so wrong-window actions fail safely.".to_string());
             clipboard_set_text(&lines.join("\n"));
             ctx.state.log("Connect info copied to clipboard.");
             show_toast(hwnd, ctx, "Connect info copied");
@@ -3135,6 +3252,27 @@ fn handle_click(hwnd: HWND, ctx: &mut UiCtx, id: HitId) {
             let paused = ctx.state.sharing_paused.load(Ordering::SeqCst);
             ctx.state.set_sharing_paused(!paused, "dashboard button");
             update_tray_tooltip(hwnd, ctx);
+        }
+        HitId::ModeStealth => {
+            let mut cfg = ctx.state.cfg.lock().unwrap();
+            if cfg.visible_mode {
+                cfg.visible_mode = false;
+                save_config(&cfg);
+                drop(cfg);
+                *ctx.state.current_action.lock().unwrap() = None;
+                ctx.state.log("Mode -> Stealth (works in background).");
+                ctx.state.notify_pill();
+            }
+        }
+        HitId::ModeVisible => {
+            let mut cfg = ctx.state.cfg.lock().unwrap();
+            if !cfg.visible_mode {
+                cfg.visible_mode = true;
+                save_config(&cfg);
+                drop(cfg);
+                ctx.state.log("Mode -> Visible (shows every action).");
+                ctx.state.notify_pill();
+            }
         }
         HitId::Autostart => {
             let cur = ctx.state.cfg.lock().unwrap().autostart_bridge;
@@ -3277,8 +3415,19 @@ fn add_tray_icon(hwnd: HWND, ctx: &mut UiCtx) {
     nid.uID = TRAY_ID;
     nid.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
     nid.uCallbackMessage = WM_TRAY_ICON;
-    nid.hIcon = ctx.icon_small;
-    let tip = wide(APP_NAME);
+    let running = ctx.state.server_running.load(Ordering::SeqCst);
+    nid.hIcon = if running && !ctx.icon_tray_on.is_null() {
+        ctx.icon_tray_on
+    } else if !ctx.icon_tray_off.is_null() {
+        ctx.icon_tray_off
+    } else {
+        ctx.icon_small
+    };
+    let tip = wide(&format!(
+        "{} — {}",
+        APP_NAME,
+        if running { "Connected" } else { "Disconnected" }
+    ));
     let n = tip.len().min(nid.szTip.len());
     nid.szTip[..n].copy_from_slice(&tip[..n]);
     unsafe {
@@ -3291,18 +3440,28 @@ fn update_tray_tooltip(hwnd: HWND, ctx: &UiCtx) {
     if !ctx.tray_added {
         return;
     }
-    let status = if ctx.state.sharing_paused.load(Ordering::SeqCst) {
-        "PAUSED"
+    let running = ctx.state.server_running.load(Ordering::SeqCst);
+    let status = if !running {
+        "Disconnected"
+    } else if ctx.state.sharing_paused.load(Ordering::SeqCst) {
+        "Connected (Paused)"
     } else if ctx.state.perm("screen_sharing") {
-        "Sharing ON"
+        "Connected — Sharing ON"
     } else {
-        "Ready"
+        "Connected"
     };
     let mut nid: NOTIFYICONDATAW = unsafe { std::mem::zeroed() };
     nid.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
     nid.hWnd = hwnd;
     nid.uID = TRAY_ID;
-    nid.uFlags = NIF_TIP;
+    nid.uFlags = NIF_TIP | NIF_ICON;
+    nid.hIcon = if running && !ctx.icon_tray_on.is_null() {
+        ctx.icon_tray_on
+    } else if !ctx.icon_tray_off.is_null() {
+        ctx.icon_tray_off
+    } else {
+        ctx.icon_small
+    };
     let tip = wide(&format!("{} — {}", APP_NAME, status));
     let n = tip.len().min(nid.szTip.len());
     nid.szTip[..n].copy_from_slice(&tip[..n]);
@@ -3663,6 +3822,23 @@ unsafe extern "system" fn wndproc(
             InvalidateRect(hwnd, std::ptr::null(), 0);
             0
         }
+        WM_APP_SHOW_UPDATE => {
+            if let Some(m) = UI_STATE.get() {
+                if let Ok(mut g) = m.lock() {
+                    if let Some(ctx) = g.as_mut() {
+                        ctx.active_page = Page::About;
+                        ctx.page_scroll = 0.0;
+                        sync_toggle_targets_from_state(hwnd, ctx);
+                        update_tray_tooltip(hwnd, ctx);
+                    }
+                }
+            }
+            ShowWindow(hwnd, SW_SHOW);
+            ShowWindow(hwnd, SW_RESTORE);
+            SetForegroundWindow(hwnd);
+            InvalidateRect(hwnd, std::ptr::null(), 0);
+            0
+        }
         0x0218 /* WM_POWERBROADCAST */ => {
             // Refresh Local/Tailscale IPs promptly after wake from sleep/hibernate
             if wparam == 0x0012 || wparam == 0x0007 {
@@ -3827,6 +4003,7 @@ unsafe extern "system" fn wndproc(
                                             stop_server(&ctx.state);
                                         }
                                         ctx.state.notify_pill();
+                                        update_tray_tooltip(hwnd, ctx);
                                     }
                                 }
                                 let actual = ctx.state.server_running.load(Ordering::SeqCst);
@@ -3932,7 +4109,7 @@ unsafe extern "system" fn wndproc(
         WM_TRAY_ICON => {
             let ev = (lparam & 0xFFFF) as u32;
             match ev {
-                WM_LBUTTONDBLCLK => {
+                WM_LBUTTONUP | WM_LBUTTONDBLCLK => {
                     ShowWindow(hwnd, SW_SHOW);
                     ShowWindow(hwnd, SW_RESTORE);
                     SetForegroundWindow(hwnd);
@@ -4029,6 +4206,8 @@ pub fn create_dashboard_window(state: Arc<AppState>) -> HWND {
     let icon_big = load_icon_from_ico_bytes(ICON_ICO_BYTES, 48);
     let icon_small = load_icon_from_ico_bytes(ICON_ICO_BYTES, 16);
     let icon_sidebar = load_icon_from_ico_bytes(ICON_ICO_BYTES, 32);
+    let icon_tray_on = create_tray_state_icon(true);
+    let icon_tray_off = create_tray_state_icon(false);
 
     let (wl, wt, wr, wb) = work_area();
     let wa_w = wr - wl;
@@ -4110,6 +4289,8 @@ pub fn create_dashboard_window(state: Arc<AppState>) -> HWND {
         icon_big,
         icon_small,
         icon_sidebar,
+        icon_tray_on,
+        icon_tray_off,
         tray_added: false,
         hdc_mem: std::ptr::null_mut(),
         hbm: std::ptr::null_mut(),
@@ -4190,8 +4371,10 @@ pub fn create_dashboard_window(state: Arc<AppState>) -> HWND {
                     }
                 }
             }
-            ShowWindow(hwnd, SW_SHOW);
-            InvalidateRect(hwnd, std::ptr::null(), 0);
+            if !state.started_hidden.load(Ordering::SeqCst) {
+                ShowWindow(hwnd, SW_SHOW);
+                InvalidateRect(hwnd, std::ptr::null(), 0);
+            }
         }
         hwnd
     }

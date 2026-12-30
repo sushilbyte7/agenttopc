@@ -100,8 +100,12 @@ fn main() {
         h
     };
 
+    let started_hidden = std::env::args().any(|a| {
+        matches!(a.as_str(), "--autostart" | "--tray" | "--minimized")
+    });
     updater::cleanup_old_exe();
     let state = AppState::new();
+    state.started_hidden.store(started_hidden, Ordering::SeqCst);
     // Migrate legacy autostart entry names; create AgentToPCAgent only if enabled.
     config::migrate_autostart(&state.cfg.lock().unwrap());
     state.delete_legacy_activity_logs();
@@ -139,13 +143,8 @@ fn main() {
         });
     }
 
-    // Start HTTP bridge server FIRST (so bridge is always reachable)
-    match server::start_server(state.clone()) {
-        Ok(msg) => state.log(format!("Bridge ready: {}", msg)),
-        Err(e) => state.log(format!("Bridge start failed: {}", e)),
-    }
-
-    // Start background capture worker (idle until screen_sharing is ON)
+    // Bridge always starts DISCONNECTED until the user manually clicks Connect.
+    // Start background capture worker (idle until screen_sharing is ON).
     server::start_capture_thread(state.clone());
 
     // Start silent update check scheduler (startup + every 24h when enabled)

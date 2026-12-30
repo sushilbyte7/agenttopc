@@ -2,7 +2,7 @@ use crate::config::{APP_NAME, VERSION};
 use crate::server::stop_server;
 use crate::state::{
     AppState, ReleaseCategory, ReleaseNotes, UpdateInfo, UpdateStatus, WhatsNewState,
-    WM_APP_REFRESH,
+    WM_APP_REFRESH, WM_APP_SHOW_UPDATE,
 };
 use serde_json::Value;
 use std::fs;
@@ -463,7 +463,13 @@ pub fn check_now_async(state: Arc<AppState>, silent: bool) {
             *state.available_update.lock().unwrap() = Some(info.clone());
             *state.update_status.lock().unwrap() = UpdateStatus::Available(info.clone());
             state.log(format!("Update available: {} {}", APP_NAME, info.version));
-            state.notify_ui(WM_APP_REFRESH);
+            // If started hidden with Windows, surface the dashboard once to show the update notice
+            // while keeping the bridge disconnected until the user presses Connect.
+            if state.started_hidden.swap(false, Ordering::SeqCst) {
+                state.notify_ui(WM_APP_SHOW_UPDATE);
+            } else {
+                state.notify_ui(WM_APP_REFRESH);
+            }
         }
         Ok(None) => {
             *state.available_update.lock().unwrap() = None;

@@ -337,7 +337,16 @@ fn desired_timer_ms(ctx: &PillCtx) -> u32 {
     };
     let pause_anim = (target_mix - ctx.pause_mix).abs() > 0.001;
     let ui_anim = !ctx.expand_anim.is_settled() || ctx.anims.values().any(|a| !a.is_settled());
-    if show_anim || pause_anim || ui_anim {
+    let has_live_action = ctx.state.is_visible_mode()
+        && ctx
+            .state
+            .current_action
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|(_, at)| at.elapsed().as_secs_f32() < 1.35)
+            .unwrap_or(false);
+    if show_anim || pause_anim || ui_anim || has_live_action {
         return ANIM_TICK_MS;
     }
     if ctx.visible && ctx.show_target > 0.5 && target_mix < 0.5 {
@@ -841,35 +850,27 @@ fn render_notch(ctx: &mut PillCtx) -> Option<Pixmap> {
     );
 
     // Reference typography (13px): bold #ffffff name + regular #ababab status
+    // In Visible mode while an action runs (or briefly after), show the plain-word action label.
     let font_px = 13.0 * s;
     let base_y = cy + 4.5 * s;
     let name_x = bx + 31.0 * s;
-    draw_text(
-        &mut pm,
-        &ctx.fonts,
-        &mut ctx.glyph_cache,
-        2, // Inter-Bold (semibold/bold name)
-        font_px,
-        name_x,
-        base_y,
-        "Agent",
-        TEXT_PRIMARY,
-    );
-    let name_w = measure_text(&ctx.fonts, &mut ctx.glyph_cache, 2, font_px, "Agent");
     let paused = ctx.state.sharing_paused.load(Ordering::SeqCst);
-    let status_txt = if paused { "Paused" } else { "Working" };
-    let status_col = lerp_col(STATUS_ACTIVE_TEXT, PAUSED_GREY, mix);
-    draw_text(
-        &mut pm,
-        &ctx.fonts,
-        &mut ctx.glyph_cache,
-        1, // Inter regular (400)
-        font_px,
-        name_x + name_w + 6.5 * s,
-        base_y,
-        status_txt,
-        status_col,
-    );
+    let live_action = if !paused && ctx.state.is_visible_mode() {
+        ctx.state
+            .current_action
+            .lock()
+            .unwrap()
+            .as_ref()
+            .and_then(|(lbl, at)| {
+                if at.elapsed().as_secs_f32() < 1.25 {
+                    Some(lbl.clone())
+                } else {
+                    None
+                }
+            })
+    } else {
+        None
+    };
 
     // Right controls (inside 300px notch body): Pause/Resume, Stop, Chevron
     let btn_d = 26.0 * s;
@@ -877,6 +878,53 @@ fn render_notch(ctx: &mut PillCtx) -> Option<Pixmap> {
     let pause_x = bx + body_w - 94.0 * s;
     let stop_x = bx + body_w - 62.0 * s;
     let chev_x = bx + body_w - 22.0 * s;
+
+    if let Some(ref action_txt) = live_action {
+        let max_txt_w = (pause_x - name_x - 8.0 * s).max(40.0 * s);
+        let mut shown = action_txt.clone();
+        while !shown.is_empty()
+            && measure_text(&ctx.fonts, &mut ctx.glyph_cache, 2, font_px, &shown) > max_txt_w
+        {
+            shown.pop();
+        }
+        draw_text(
+            &mut pm,
+            &ctx.fonts,
+            &mut ctx.glyph_cache,
+            2,
+            font_px,
+            name_x,
+            base_y,
+            &shown,
+            TEXT_PRIMARY,
+        );
+    } else {
+        draw_text(
+            &mut pm,
+            &ctx.fonts,
+            &mut ctx.glyph_cache,
+            2, // Inter-Bold (semibold/bold name)
+            font_px,
+            name_x,
+            base_y,
+            "Agent",
+            TEXT_PRIMARY,
+        );
+        let name_w = measure_text(&ctx.fonts, &mut ctx.glyph_cache, 2, font_px, "Agent");
+        let status_txt = if paused { "Paused" } else { "Working" };
+        let status_col = lerp_col(STATUS_ACTIVE_TEXT, PAUSED_GREY, mix);
+        draw_text(
+            &mut pm,
+            &ctx.fonts,
+            &mut ctx.glyph_cache,
+            1, // Inter regular (400)
+            font_px,
+            name_x + name_w + 6.5 * s,
+            base_y,
+            status_txt,
+            status_col,
+        );
+    }
 
     // One-click Pause / Resume button
     let (h_p, p_p) = get_anim(ctx, HitId::PauseBtn);
@@ -1362,6 +1410,24 @@ unsafe extern "system" fn pill_wndproc(
                             // Active breathing (same period/depth as border.rs)
                             if ctx.show_target > 0.5 && ctx.pause_mix < 0.999 {
                                 ctx.breath_t = (ctx.breath_t + dt) % BREATH_PERIOD_SECS;
+                                dirty = true;
+                            }
+
+                            // Expire Visible-mode action label smoothly back to "Agent Working"
+                            let expired_action = {
+                                let mut slot = ctx.state.current_action.lock().unwrap();
+                                if let Some((_, at)) = slot.as_ref() {
+                                    if at.elapsed().as_secs_f32() >= 1.25 {
+                                        *slot = None;
+                                        true
+                                    } else {
+                                        false
+                                    }
+                                } else {
+                                    false
+                                }
+                            };
+                            if expired_action {
                                 dirty = true;
                             }
 
