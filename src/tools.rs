@@ -1152,17 +1152,12 @@ fn call_tool_impl(state: &Arc<AppState>, name: &str, args: &Value) -> Result<Val
             }
             let frame = {
                 let guard = state.latest_frame.lock().unwrap();
-                let (mut guard, _) = if guard.frame.is_none() {
-                    state
+                if guard.frame.is_none() {
+                    let (guard, _) = state
                         .frame_cond
                         .wait_timeout(guard, Duration::from_millis(2000))
-                        .unwrap()
-                } else {
-                    (guard, unsafe { std::mem::zeroed() })
-                };
-                if guard.frame.is_none() {
-                    let _ = &mut guard;
-                    None
+                        .unwrap();
+                    guard.frame.clone()
                 } else {
                     guard.frame.clone()
                 }

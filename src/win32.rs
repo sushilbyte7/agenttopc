@@ -10,7 +10,7 @@ const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 use std::sync::{Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
-use windows_sys::Win32::Foundation::{POINT, SIZE};
+use windows_sys::Win32::Foundation::POINT;
 use windows_sys::Win32::Graphics::Gdi::{
     CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject, GetDC, GetDIBits,
     ReleaseDC, SelectObject, SetStretchBltMode, StretchBlt, BITMAPINFO, BITMAPINFOHEADER, BI_RGB,
@@ -861,5 +861,3 @@ pub fn pick_folder(owner_hwnd: isize, title: &str) -> Option<String> {
         }
     }
 }
-
-pub fn _unused_size_hint(_s: SIZE) {}

@@ -45,9 +45,6 @@ const D3D11_CPU_ACCESS_READ: u32 = 0x20000;
 const D3D11_MAP_READ: u32 = 1;
 
 const DXGI_ERROR_WAIT_TIMEOUT: i32 = 0x887A_0027_u32 as i32;
-const DXGI_ERROR_ACCESS_LOST: i32 = 0x887A_0026_u32 as i32;
-const DXGI_ERROR_DEVICE_REMOVED: i32 = 0x887A_0005_u32 as i32;
-const DXGI_ERROR_DEVICE_RESET: i32 = 0x887A_0007_u32 as i32;
 
 const RETRY_COOLDOWN: Duration = Duration::from_secs(2);
 
@@ -468,16 +465,8 @@ impl DxgiInner {
             }
             if hr < 0 || resource.is_null() {
                 com_release(resource);
-                if hr == DXGI_ERROR_ACCESS_LOST
-                    || hr == DXGI_ERROR_DEVICE_REMOVED
-                    || hr == DXGI_ERROR_DEVICE_RESET
-                {
-                    self.release_all();
-                    self.retry_after = Some(Instant::now() + RETRY_COOLDOWN);
-                } else {
-                    self.release_all();
-                    self.retry_after = Some(Instant::now() + RETRY_COOLDOWN);
-                }
+                self.release_all();
+                self.retry_after = Some(Instant::now() + RETRY_COOLDOWN);
                 return AcquireResult::Failed;
             }
 
