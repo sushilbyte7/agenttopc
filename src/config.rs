@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 
 pub const APP_NAME: &str = "AgentToPC";
 pub const APP_ID: &str = "AgentToPC.DesktopAgent";
-pub const VERSION: &str = "1.4.0";
+pub const VERSION: &str = "2.0.0";
 pub const DEFAULT_PORT: u16 = 8765;
 
 const LEGACY_REMOVED_KEYS: &[&str] = &["gemini_api_key", "gemini_model"];
