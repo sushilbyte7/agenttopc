@@ -27,22 +27,17 @@ pub const FILLET_R: f32 = 12.0; // measured 11.88 CSS px (rms 0.23px)
 const BEZEL_RGB: (f32, f32, f32) = (11.0 / 255.0, 11.0 / 255.0, 12.0 / 255.0); // #0b0b0c
 
 const ACTIVE_GLOW_RGB: (f32, f32, f32) = (228.0 / 255.0, 219.0 / 255.0, 210.0 / 255.0); // #E4DBD2
-const ACTIVE_FALLOFF_PX: f32 = 26.0;
-// Tight two-stage profile matching live Muse overlay (c1=0.327 s1=1.5 + c2=0.156 s2=10.5, rms 0.0053)
-const ACTIVE_GLOW_STOPS: [(f32, f32); 13] = [
+const ACTIVE_FALLOFF_PX: f32 = 14.0;
+// Tight hugging rim: preserves exact 0.49 peak from live Muse while fading fast with zero fog.
+const ACTIVE_GLOW_STOPS: [(f32, f32); 8] = [
     (0.0, 0.49),
-    (1.0, 0.40),
-    (2.0, 0.28),
-    (3.0, 0.21),
-    (4.0, 0.16),
-    (6.0, 0.14),
-    (8.0, 0.11),
-    (10.0, 0.095),
-    (12.0, 0.077),
-    (16.0, 0.048),
-    (20.0, 0.023),
-    (24.0, 0.013),
-    (26.0, 0.00),
+    (1.0, 0.34),
+    (2.0, 0.21),
+    (3.5, 0.12),
+    (5.5, 0.065),
+    (8.0, 0.032),
+    (11.0, 0.012),
+    (14.0, 0.00),
 ];
 
 const PAUSED_GLOW_RGB: (f32, f32, f32) = (138.0 / 255.0, 141.0 / 255.0, 145.0 / 255.0); // #8a8d91
@@ -182,11 +177,19 @@ impl FrameParams {
         let glow_r = ACTIVE_GLOW_RGB.0 * (1.0 - pause_eased) + PAUSED_GLOW_RGB.0 * pause_eased;
         let glow_g = ACTIVE_GLOW_RGB.1 * (1.0 - pause_eased) + PAUSED_GLOW_RGB.1 * pause_eased;
         let glow_b = ACTIVE_GLOW_RGB.2 * (1.0 - pause_eased) + PAUSED_GLOW_RGB.2 * pause_eased;
+        // Snap settled bezel width to integer physical px (matches Muse 8px @ 1.25x) so the
+        // first glow row gets full peak brightness instead of a 50% anti-aliased smear.
+        let raw_fw = BEZEL_W * ctx.scale * show_eased;
+        let frame_w = if show_eased >= 0.999 {
+            raw_fw.round()
+        } else {
+            raw_fw
+        };
         Self {
             w: ctx.w as f32,
             h: ctx.h as f32,
             scale: ctx.scale,
-            frame_w: BEZEL_W * ctx.scale * show_eased,
+            frame_w,
             fillet_r: FILLET_R * ctx.scale * show_eased,
             show_eased,
             pause_eased,
@@ -687,8 +690,8 @@ mod tests {
     fn paused_glow_is_dimmer_and_half_spread() {
         assert!(approx(paused_glow_alpha(0.0), 0.49 * 0.35, 1e-4));
         assert!(approx(paused_glow_alpha(5.0), active_glow_alpha(10.0) * 0.35, 1e-4));
+        assert_eq!(paused_glow_alpha(7.0), 0.0);
         assert_eq!(paused_glow_alpha(13.0), 0.0);
-        assert_eq!(paused_glow_alpha(16.0), 0.0);
     }
 
     #[test]
@@ -744,13 +747,17 @@ mod tests {
         assert_eq!(compose_pixel(2.0, 150.0, &active), 0xFF0B_0B0C);
         // Interior pixel (100, 150): transparent
         assert_eq!(compose_pixel(100.0, 150.0, &active), 0);
-        // First glow pixel just past AA seam (7.0, 150.0): warm #E4DBD2 glow
+        // Peak glow pixel right at bezel inner edge (6.5, 150.0): warm #E4DBD2 glow (~0.415 at 0.5px)
+        let peak_px = compose_pixel(6.5, 150.0, &active);
+        let peak_a = (peak_px >> 24) & 0xFF;
+        assert!(peak_a >= 100 && peak_a <= 128, "unexpected active peak alpha {peak_a}");
+        // 1px inside bezel edge (7.0, 150.0): tight fast falloff (~0.34)
         let glow_px = compose_pixel(7.0, 150.0, &active);
         let ga = (glow_px >> 24) & 0xFF;
         let gr = (glow_px >> 16) & 0xFF;
         let gg = (glow_px >> 8) & 0xFF;
         let gb = glow_px & 0xFF;
-        assert!(ga > 100 && ga <= 128, "unexpected active glow alpha {ga}");
+        assert!(ga >= 80 && ga <= 96, "unexpected active glow alpha at 1px {ga}");
         assert!(gr >= gg && gg >= gb, "expected warm #E4DBD2 tint, got ({gr},{gg},{gb})");
 
         // Paused frame: cooler #8a8d91, much dimmer
@@ -765,7 +772,7 @@ mod tests {
         let pa = (p_px >> 24) & 0xFF;
         let pr = (p_px >> 16) & 0xFF;
         let pb = p_px & 0xFF;
-        assert!(pa > 20 && pa < ga / 2, "unexpected paused alpha {pa} vs active {ga}");
+        assert!(pa >= 15 && pa < ga / 2, "unexpected paused alpha {pa} vs active {ga}");
         assert!(pb >= pr, "expected cooler #8a8d91 tint, got ({pr}, {pb})");
 
         // Breath stays in [0.87, 1.00] while Active and is exact 1.0 when Paused

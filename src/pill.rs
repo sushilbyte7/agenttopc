@@ -38,31 +38,25 @@ const NOTCH_W: f32 = 308.0;
 const NOTCH_H: f32 = 40.0;
 const SHOULDER_R: f32 = 15.0; // measured 14.80 CSS px concave shoulder radius (rms 0.21px)
 const BOT_R: f32 = 17.5; // measured 17.44 CSS px bottom convex corner radius (rms 0.20px)
-const GLOW_FALLOFF_PX: f32 = 26.0; // ~26px CSS continuous glow spread
+const GLOW_FALLOFF_PX: f32 = 16.0; // tight hugging glow fading fast with zero fog
 const GLOW_PAD: f32 = 28.0; // transparent margin around silhouette for full glow & border handoff
 const WIN_BASE_W: f32 = NOTCH_W + (SHOULDER_R + GLOW_PAD) * 2.0; // 394px logical
 const PANEL_EXTRA_H: f32 = 74.0;
 
-// Exact reference notch glow profile (stronger than border: peak ~#928a8c vs border ~#7c7677)
-// Tight two-stage profile matching live Muse overlay (c1=0.322 s1=1.7 + c2=0.271 s2=9.5, rms 0.0073)
+// Tight hugging rim: preserves full 0.62 peak (stronger than border 0.49) while fading fast.
 const ACTIVE_GLOW_RGB: (f32, f32, f32) = (228.0 / 255.0, 219.0 / 255.0, 210.0 / 255.0); // #E4DBD2
 const PAUSED_GLOW_RGB: (f32, f32, f32) = (138.0 / 255.0, 141.0 / 255.0, 145.0 / 255.0); // #8a8d91
 const PAUSED_INTENSITY_SCALE: f32 = 0.35; // 35% of Active intensity
-const PAUSED_SPREAD_RATIO: f32 = 0.5; // half spread (13px CSS)
-const NOTCH_GLOW_STOPS: [(f32, f32); 13] = [
+const PAUSED_SPREAD_RATIO: f32 = 0.5; // half spread (8px CSS)
+const NOTCH_GLOW_STOPS: [(f32, f32); 8] = [
     (0.0, 0.62),
-    (1.0, 0.53),
-    (2.0, 0.42),
-    (3.0, 0.33),
-    (4.0, 0.28),
-    (6.0, 0.23),
-    (8.0, 0.18),
-    (10.0, 0.15),
-    (12.0, 0.12),
-    (16.0, 0.07),
-    (20.0, 0.035),
-    (24.0, 0.018),
-    (26.0, 0.00),
+    (1.0, 0.46),
+    (2.0, 0.31),
+    (3.5, 0.19),
+    (5.5, 0.11),
+    (8.0, 0.058),
+    (12.0, 0.018),
+    (16.0, 0.00),
 ];
 
 // Reference colors & typography
@@ -1324,13 +1318,19 @@ fn push_layered(hwnd: HWND, ctx: &mut PillCtx, pm: &Pixmap) {
     let gg = ACTIVE_GLOW_RGB.1 * (1.0 - pause_eased) + PAUSED_GLOW_RGB.1 * pause_eased;
     let gb = ACTIVE_GLOW_RGB.2 * (1.0 - pause_eased) + PAUSED_GLOW_RGB.2 * pause_eased;
 
-    let bezel_h = BEZEL_W * ctx.scale * show_eased;
-    let shoulder_r = (SHOULDER_R * ctx.scale).min((ctx.body_h - BEZEL_W * ctx.scale).max(0.0) * show_eased);
+    // Snap settled bezel height to integer physical px (matches border.rs & live Muse 8px @ 1.25x)
+    // so the top rim stays razor-sharp with full peak brightness.
+    let full_bezel_h = (BEZEL_W * ctx.scale).round();
+    let bezel_h = if show_eased >= 0.999 {
+        full_bezel_h
+    } else {
+        BEZEL_W * ctx.scale * show_eased
+    };
+    let shoulder_r = (SHOULDER_R * ctx.scale).min((ctx.body_h - full_bezel_h).max(0.0) * show_eased);
     let bot_r = BOT_R * ctx.scale;
     let glow_pad = GLOW_PAD * ctx.scale;
     let wf = w as f32;
     let body_h = ctx.body_h;
-    let full_bezel_h = BEZEL_W * ctx.scale;
     let eff_body_h = bezel_h + (body_h - full_bezel_h).max(0.0) * show_eased;
     let pm_shift_y = (body_h - eff_body_h).round() as i32;
     let (sw, _sh) = screen_size();
@@ -2218,16 +2218,16 @@ mod tests {
 
     #[test]
     fn notch_glow_stronger_than_border_and_paused_dimmer() {
-        // Peak 0.62 > border peak 0.49, and stronger at every spread distance
-        for d in [0.0, 1.0, 2.0, 4.0, 6.0, 10.0, 16.0, 20.0, 24.0] {
+        // Peak 0.62 > border peak 0.49, and stronger at every spread distance inside falloff
+        for d in [0.0, 1.0, 2.0, 3.5, 5.5, 8.0, 11.0, 13.0] {
             assert!(
                 active_glow_alpha(d) > crate::border::active_glow_alpha(d),
                 "notch glow must exceed border glow at d={d}"
             );
         }
-        assert_eq!(active_glow_alpha(26.0), 0.0);
+        assert_eq!(active_glow_alpha(16.0), 0.0);
         assert!((paused_glow_alpha(0.0) - active_glow_alpha(0.0) * 0.35).abs() < 1e-4);
-        assert_eq!(paused_glow_alpha(13.0), 0.0);
+        assert_eq!(paused_glow_alpha(8.0), 0.0);
     }
 
     #[test]
@@ -2267,7 +2267,7 @@ mod tests {
         let s = 1.25_f32;
         let w = (WIN_BASE_W * s).round();
         let body_h = NOTCH_H * s;
-        let bezel_h = BEZEL_W * s;
+        let bezel_h = (BEZEL_W * s).round();
         let shoulder_r = SHOULDER_R * s;
         let bot_r = BOT_R * s;
         let glow_pad = GLOW_PAD * s;
