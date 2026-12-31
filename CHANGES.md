@@ -1,5 +1,24 @@
 # Changelog
 
+## 2.0.0
+## New features
+- First-run setup guide: a short three-step walkthrough on first launch, reopenable anytime from the General page
+- Permission presets: save your regular set, apply it in one click, or turn everything off while staying connected
+- Copy connect info and Setup guide right on the pairing code card; address lines removed
+- Visible command window is now large and readable, with colours, Copy, and a hide countdown
+- Expanded notch shows live mode with one-click Stealth/Visible switch and tooltips
+## Improvements
+- Notch flicker fixed; dragged pill glides back to centre after 5 seconds and always launches centred
+- Chevron opens the notch options on hover; mode switching is live with a toast
+- Pairing code no longer changes on Stop or restart — only Regenerate and Emergency disconnect change it
+- Dashboard is larger (880x620), toasts sit bottom-centre, sidebar shows live status, About page refreshed
+- Glow hugs the border and pill as a tight rim with no fog; border routes around the pill
+- README rewritten with hero banner, three layers of security, and a how-it-works diagram
+## Security fixes
+- Background capture no longer runs while disconnected; border and pill stay hidden until connected
+- Self-updater verifies downloads with SHA-256 checksums and relaunches reliably
+- Bounded request workers so a flood of requests cannot exhaust the app
+
 ## 1.4.0
 ## New features
 - Stealth and Visible modes: Stealth works fast in the background, Visible shows every action live in the notch, a live terminal window, and the activity log
