@@ -98,7 +98,8 @@ pub struct Config {
     #[serde(default = "default_true")]
     pub setup_seen: bool,
     /// Set to true permanently once any AI agent authenticates successfully at least once.
-    #[serde(default)]
+    /// Defaults to true when deserializing older configs (upgrade safe); fresh installs start at false.
+    #[serde(default = "default_true")]
     pub has_connected: bool,
     /// Preserve any unknown non-legacy keys from Python config without error.
     #[serde(flatten)]
@@ -448,10 +449,10 @@ mod tests {
         let old_json = r#"{"pairing_code":"123456","port":8765}"#;
         let parsed: Config = serde_json::from_str(old_json).unwrap();
         assert!(parsed.setup_seen, "upgrade config must not auto-open first-run modal");
-        assert!(!parsed.has_connected);
+        assert!(parsed.has_connected, "upgrade config must not show quiet setup hint line");
 
         let fresh = Config::default();
         assert!(!fresh.setup_seen, "fresh config must auto-open first-run modal");
-        assert!(!fresh.has_connected);
+        assert!(!fresh.has_connected, "fresh config must start with has_connected false");
     }
 }
