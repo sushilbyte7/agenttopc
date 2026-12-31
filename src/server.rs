@@ -35,6 +35,8 @@ fn check_auth(state: &AppState, req: &Request, ip: &str) -> AuthResult {
     let mut lim = state.auth_limiter.lock().unwrap();
     if ok {
         lim.record_success(ip);
+        drop(lim);
+        state.mark_agent_connected();
         AuthResult::Ok
     } else {
         let just_blocked = lim.record_failure(ip);

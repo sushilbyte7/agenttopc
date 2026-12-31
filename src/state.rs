@@ -419,6 +419,30 @@ impl AppState {
         self.cfg.lock().unwrap().pairing_code.clone()
     }
 
+    pub fn mark_setup_seen(&self) {
+        let mut cfg = self.cfg.lock().unwrap();
+        if !cfg.setup_seen {
+            cfg.setup_seen = true;
+            save_config(&cfg);
+        }
+    }
+
+    pub fn mark_agent_connected(&self) {
+        let changed = {
+            let mut cfg = self.cfg.lock().unwrap();
+            if !cfg.has_connected {
+                cfg.has_connected = true;
+                save_config(&cfg);
+                true
+            } else {
+                false
+            }
+        };
+        if changed {
+            self.notify_ui(WM_APP_REFRESH);
+        }
+    }
+
     pub fn approved_folder(&self) -> String {
         let folder = self.cfg.lock().unwrap().approved_folder.clone();
         let _ = create_dir_all(&folder);

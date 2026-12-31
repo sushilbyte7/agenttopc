@@ -93,6 +93,13 @@ pub struct Config {
     /// Operation mode: false = Stealth (default, Recommended), true = Visible.
     #[serde(default)]
     pub visible_mode: bool,
+    /// First-run setup guide dismissed. Defaults to true when deserializing older configs (upgrade safe);
+    /// brand-new installs start at false via Config::default().
+    #[serde(default = "default_true")]
+    pub setup_seen: bool,
+    /// Set to true permanently once any AI agent authenticates successfully at least once.
+    #[serde(default)]
+    pub has_connected: bool,
     /// Preserve any unknown non-legacy keys from Python config without error.
     #[serde(flatten)]
     pub extra: HashMap<String, Value>,
@@ -163,6 +170,8 @@ impl Default for Config {
             check_updates: true,
             notch_x: default_notch_x(),
             visible_mode: false,
+            setup_seen: false,
+            has_connected: false,
             extra: HashMap::new(),
         }
     }
@@ -432,5 +441,17 @@ mod tests {
             new_def.to_string_lossy()
         );
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn old_config_without_setup_seen_treats_setup_as_seen() {
+        let old_json = r#"{"pairing_code":"123456","port":8765}"#;
+        let parsed: Config = serde_json::from_str(old_json).unwrap();
+        assert!(parsed.setup_seen, "upgrade config must not auto-open first-run modal");
+        assert!(!parsed.has_connected);
+
+        let fresh = Config::default();
+        assert!(!fresh.setup_seen, "fresh config must auto-open first-run modal");
+        assert!(!fresh.has_connected);
     }
 }

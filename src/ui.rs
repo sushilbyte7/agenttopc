@@ -472,9 +472,12 @@ enum HitId {
     StartStopBridge,
     CopyCodeIcon,
     ToggleRevealCode,
-    ToggleRevealAddrs,
     Regenerate,
     CopyConnectInfo,
+    OpenSetupGuide,
+    SetupModalClose,
+    SetupModalBody,
+    SetupGoPermissions,
     PauseResume,
     ModeStealth,
     ModeVisible,
@@ -529,7 +532,6 @@ struct UiCtx {
     win_h: i32,
     active_page: Page,
     code_revealed: bool,
-    addrs_revealed: bool,
     code_copied_at: Option<Instant>,
     plug: PlugConnectAnim,
     page_scroll: f32,
@@ -546,6 +548,7 @@ struct UiCtx {
     log_drag_start_y: f32,
     log_drag_start_val: f32,
     power_modal_open: bool,
+    setup_modal_open: bool,
     whats_new_modal_open: bool,
     whats_new_scroll: f32,
     whats_new_max_scroll: f32,
@@ -1933,10 +1936,8 @@ fn render_page_content(ctx: &mut UiCtx, cw: u32, ch: u32, s: f32, main_x_abs: f3
             );
             y += 56.0 * s;
 
-            // --- Pairing code card (compact to fit Mode switch cleanly at 760x534) ---
-            let ips = ctx.state.cached_ips.lock().unwrap().clone();
-            let port = ctx.state.cfg.lock().unwrap().port;
-            let card_h = 138.0 * s;
+            // --- Pairing code card (compact, no address lines; Copy connect info + Setup guide) ---
+            let card_h = 128.0 * s;
             render_card(&mut pm, pad_x, y, iw, card_h, 14.0 * s, CARD_BG, CARD_BORDER);
             let cp = pad_x + 18.0 * s;
             let cw_in = iw - 36.0 * s;
@@ -2079,82 +2080,27 @@ fn render_page_content(ctx: &mut UiCtx, cw: u32, ch: u32, s: f32, main_x_abs: f3
             // Divider
             fill_rect(&mut pm, cp, y + 81.0 * s, cw_in, 1.0, CARD_BORDER);
 
-            // Local & Tailscale address lines
-            let mut local_addr = None;
-            let mut ts_addr = None;
-            for ip in &ips {
-                if ip.starts_with("100.") {
-                    if ts_addr.is_none() {
-                        ts_addr = Some(format!("http://{}:{}", ip, port));
-                    }
-                } else if local_addr.is_none() {
-                    local_addr = Some(format!("http://{}:{}", ip, port));
-                }
-            }
-            let (l_disp, l_font, l_track) = if ctx.addrs_revealed {
-                (local_addr.unwrap_or_else(|| "Not detected".to_string()), 1, 0.0)
-            } else if local_addr.is_some() {
-                ("**************".to_string(), 0, 1.5 * s)
-            } else {
-                ("Not detected".to_string(), 1, 0.0)
-            };
-            let (t_disp, t_font, t_track) = if ctx.addrs_revealed {
-                (ts_addr.unwrap_or_else(|| "Not connected".to_string()), 1, 0.0)
-            } else if ts_addr.is_some() {
-                ("**************".to_string(), 0, 1.5 * s)
-            } else {
-                ("Not connected".to_string(), 1, 0.0)
-            };
-            draw_text(&mut pm, &ctx.fonts, &mut ctx.glyph_cache, 1, 11.5 * s, cp, y + 103.0 * s, "Local", TEXT_MUTED, 0.0, None);
-            draw_text(&mut pm, &ctx.fonts, &mut ctx.glyph_cache, l_font, 11.5 * s, cp + 68.0 * s, y + 103.0 * s, &l_disp, TEXT_MUTED, l_track, None);
-            draw_text(&mut pm, &ctx.fonts, &mut ctx.glyph_cache, 1, 11.5 * s, cp, y + 122.0 * s, "Tailscale", TEXT_MUTED, 0.0, None);
-            draw_text(&mut pm, &ctx.fonts, &mut ctx.glyph_cache, t_font, 11.5 * s, cp + 68.0 * s, y + 122.0 * s, &t_disp, TEXT_MUTED, t_track, None);
-
-            // Small "Connect info" button with copy icon on right, plus eye toggle for both addresses
-            let ci_w = 122.0 * s;
-            let ci_h = 34.0 * s;
-            let ci_x = cp + cw_in - ci_w;
-            let ci_y = y + 92.0 * s;
-            let a_ey_sz = ci_h;
-            let a_ey_x = ci_x - 8.0 * s - a_ey_sz;
-            let (h_ae, p_ae) = get_hit_anim(ctx, HitId::ToggleRevealAddrs);
-            let ae_sc = (1.0 - PRESS_SHRINK * p_ae).clamp(0.92, 1.02);
-            let ae_bg = lerp_col(lerp_col(SECONDARY, SECONDARY_HOVER, h_ae), SECONDARY_PRESS, p_ae);
-            let aex_r = a_ey_x + a_ey_sz * (1.0 - ae_sc) * 0.5;
-            let aey_r = ci_y + a_ey_sz * (1.0 - ae_sc) * 0.5;
-            render_card(&mut pm, aex_r, aey_r, a_ey_sz * ae_sc, a_ey_sz * ae_sc, 10.0 * s * ae_sc, ae_bg, SECONDARY_BORDER);
-            draw_icon_eye(
-                &mut pm,
-                a_ey_x + a_ey_sz * 0.5,
-                ci_y + a_ey_sz * 0.5,
-                16.0 * s * ae_sc,
-                ctx.addrs_revealed,
-                if ctx.addrs_revealed { MINT } else { TEXT_PRIMARY },
-                1.4 * s,
-            );
-            page_hits.push(HitRect {
-                id: HitId::ToggleRevealAddrs,
-                x: a_ey_x,
-                y: ci_y,
-                w: a_ey_sz,
-                h: a_ey_sz,
-            });
+            // Compact footer row: Copy connect info button + small Setup guide link
+            let ci_w = 144.0 * s;
+            let ci_h = 30.0 * s;
+            let ci_x = cp;
+            let ci_y = y + 90.0 * s;
             let (h_ci, p_ci) = get_hit_anim(ctx, HitId::CopyConnectInfo);
             let ci_sc = (1.0 - PRESS_SHRINK * p_ci).clamp(0.92, 1.02);
             let ci_bg = lerp_col(lerp_col(SECONDARY, SECONDARY_HOVER, h_ci), SECONDARY_PRESS, p_ci);
             let csx = ci_x + ci_w * (1.0 - ci_sc) * 0.5;
             let csy = ci_y + ci_h * (1.0 - ci_sc) * 0.5;
-            render_card(&mut pm, csx, csy, ci_w * ci_sc, ci_h * ci_sc, 10.0 * s * ci_sc, ci_bg, SECONDARY_BORDER);
-            draw_icon_copy(&mut pm, csx + 20.0 * s * ci_sc, csy + ci_h * 0.5 * ci_sc, 13.0 * s * ci_sc, TEXT_PRIMARY, 1.3 * s);
+            render_card(&mut pm, csx, csy, ci_w * ci_sc, ci_h * ci_sc, 9.0 * s * ci_sc, ci_bg, SECONDARY_BORDER);
+            draw_icon_copy(&mut pm, csx + 18.0 * s * ci_sc, csy + ci_h * 0.5 * ci_sc, 12.5 * s * ci_sc, TEXT_PRIMARY, 1.3 * s);
             draw_text(
                 &mut pm,
                 &ctx.fonts,
                 &mut ctx.glyph_cache,
                 1,
-                12.0 * s * ci_sc,
-                csx + 34.0 * s * ci_sc,
+                11.5 * s * ci_sc,
+                csx + 31.0 * s * ci_sc,
                 csy + ci_h * 0.5 * ci_sc + 4.0 * s * ci_sc,
-                "Connect info",
+                "Copy connect info",
                 TEXT_PRIMARY,
                 0.0,
                 None,
@@ -2167,7 +2113,43 @@ fn render_page_content(ctx: &mut UiCtx, cw: u32, ch: u32, s: f32, main_x_abs: f3
                 h: ci_h,
             });
 
+            // Small "Setup guide" link beside Copy connect info
+            let sg_lbl = "Setup guide";
+            let sg_w = measure_text(&ctx.fonts, &mut ctx.glyph_cache, 1, 11.5 * s, sg_lbl, 0.0) + 12.0 * s;
+            let sg_x = ci_x + ci_w + 10.0 * s;
+            let (h_sg, _p_sg) = get_hit_anim(ctx, HitId::OpenSetupGuide);
+            let sg_col = lerp_col(TEXT_MUTED, MINT, h_sg);
+            draw_text_centered(&mut pm, &ctx.fonts, &mut ctx.glyph_cache, 1, 11.5 * s, sg_x, ci_y, sg_w, ci_h, sg_lbl, sg_col);
+            page_hits.push(HitRect {
+                id: HitId::OpenSetupGuide,
+                x: sg_x,
+                y: ci_y,
+                w: sg_w,
+                h: ci_h,
+            });
+
             y += card_h + 8.0 * s;
+
+            // Quiet safety line until an agent has connected successfully at least once
+            let has_connected = ctx.state.cfg.lock().unwrap().has_connected;
+            if !has_connected {
+                let hint_h = 20.0 * s;
+                let prefix = "No agent connected yet \u{2014} open ";
+                draw_text(&mut pm, &ctx.fonts, &mut ctx.glyph_cache, 1, 11.0 * s, pad_x + 4.0 * s, y + 13.0 * s, prefix, TEXT_MUTED, 0.0, None);
+                let pw = measure_text(&ctx.fonts, &mut ctx.glyph_cache, 1, 11.0 * s, prefix, 0.0);
+                let lnk_w = measure_text(&ctx.fonts, &mut ctx.glyph_cache, 1, 11.0 * s, "Setup guide", 0.0);
+                let lnk_col = lerp_col(MINT, MINT_HOVER, h_sg);
+                draw_text(&mut pm, &ctx.fonts, &mut ctx.glyph_cache, 1, 11.0 * s, pad_x + 4.0 * s + pw, y + 13.0 * s, "Setup guide", lnk_col, 0.0, None);
+                draw_text(&mut pm, &ctx.fonts, &mut ctx.glyph_cache, 1, 11.0 * s, pad_x + 4.0 * s + pw + lnk_w, y + 13.0 * s, " to get started.", TEXT_MUTED, 0.0, None);
+                page_hits.push(HitRect {
+                    id: HitId::OpenSetupGuide,
+                    x: pad_x,
+                    y,
+                    w: iw,
+                    h: hint_h,
+                });
+                y += hint_h + 6.0 * s;
+            }
 
             // --- Stealth / Visible mode selector (near top of General page) ---
             let mode_h = 58.0 * s;
@@ -2873,7 +2855,7 @@ fn render_dashboard(ctx: &mut UiCtx) -> Option<Pixmap> {
     stroke_rrect(&mut pm, 0.0, 0.0, wf, hf, 10.0 * s, 2.0, (5, 6, 7, 255));
 
     // Hover tooltips for Copy & Eye icon buttons!
-    if !ctx.power_modal_open && !ctx.whats_new_modal_open {
+    if !ctx.power_modal_open && !ctx.setup_modal_open && !ctx.whats_new_modal_open {
         let tip_txt = match ctx.hovered {
             Some(HitId::CopyCodeIcon) => Some("Copy code"),
             Some(HitId::ToggleRevealCode) => {
@@ -2881,13 +2863,6 @@ fn render_dashboard(ctx: &mut UiCtx) -> Option<Pixmap> {
                     Some("Hide code")
                 } else {
                     Some("Show code")
-                }
-            }
-            Some(HitId::ToggleRevealAddrs) => {
-                if ctx.addrs_revealed {
-                    Some("Hide addresses")
-                } else {
-                    Some("Show addresses")
                 }
             }
             _ => None,
@@ -2954,6 +2929,93 @@ fn render_dashboard(ctx: &mut UiCtx) -> Option<Pixmap> {
         draw_button(&mut pm, &mut ctx.hits, &ctx.fonts, &mut ctx.glyph_cache, h_c, p_c, HitId::PowerCancel, mx + 24.0 * s, by, bw, bh, 10.0 * s, "Cancel", 12.5 * s, SECONDARY, SECONDARY_HOVER, SECONDARY_PRESS, TEXT_PRIMARY, Some(SECONDARY_BORDER), true);
         let (h_on, p_on) = get_hit_anim(ctx, HitId::PowerTurnOn);
         draw_button(&mut pm, &mut ctx.hits, &ctx.fonts, &mut ctx.glyph_cache, h_on, p_on, HitId::PowerTurnOn, mx + 24.0 * s + bw + 10.0 * s, by, bw, bh, 10.0 * s, "Turn on", 12.5 * s, DANGER_SOLID, DANGER_SOLID_HOVER, DANGER_SOLID_PRESS, TEXT_PRIMARY, Some(DANGER_SOLID), true);
+    }
+
+    // --- First-run / reusable "Connect an AI agent" Setup Modal ---
+    if ctx.setup_modal_open && !ctx.power_modal_open && !ctx.whats_new_modal_open {
+        ctx.hits.clear();
+        fill_rect(&mut pm, 0.0, 0.0, wf, hf, (0, 0, 0, 204));
+        ctx.hits.push(HitRect { id: HitId::SetupModalClose, x: 0.0, y: 0.0, w: wf, h: hf });
+
+        let mw = (wf - 84.0 * s).min(524.0 * s).max(360.0 * s);
+        let mh = (hf - 84.0 * s).min(388.0 * s).max(300.0 * s);
+        let mx = (wf - mw) * 0.5;
+        let my = (hf - mh) * 0.5;
+        render_card(&mut pm, mx, my, mw, mh, 14.0 * s, (16, 20, 22, 255), CARD_BORDER);
+        ctx.hits.push(HitRect { id: HitId::SetupModalBody, x: mx, y: my, w: mw, h: mh });
+
+        let pad = 22.0 * s;
+        let hdr_h = 68.0 * s;
+        let ftr_h = 56.0 * s;
+        draw_text(&mut pm, &ctx.fonts, &mut ctx.glyph_cache, 0, 19.0 * s, mx + pad, my + 31.0 * s, "Connect an AI agent", TEXT_PRIMARY, 0.0, None);
+        draw_text(&mut pm, &ctx.fonts, &mut ctx.glyph_cache, 1, 11.5 * s, mx + pad, my + 52.0 * s, "Three quick steps to get set up", TEXT_MUTED, 0.0, None);
+
+        // Close X button
+        let cx_sz = 28.0 * s;
+        let cx_x = mx + mw - pad - cx_sz + 4.0 * s;
+        let cx_y = my + 18.0 * s;
+        let (h_sx, p_sx) = get_hit_anim(ctx, HitId::SetupModalClose);
+        let x_bg = lerp_col((0, 0, 0, 0), SECONDARY_HOVER, h_sx);
+        if x_bg.3 > 0 {
+            fill_rrect(&mut pm, cx_x, cx_y, cx_sz, cx_sz, 8.0 * s, x_bg);
+        }
+        let x_col = lerp_col(TEXT_MUTED, TEXT_PRIMARY, (h_sx + p_sx * 0.2).clamp(0.0, 1.0));
+        draw_text_centered(&mut pm, &ctx.fonts, &mut ctx.glyph_cache, 2, 16.0 * s, cx_x, cx_y - 1.0 * s, cx_sz, cx_sz, "\u{00D7}", x_col);
+        ctx.hits.push(HitRect { id: HitId::SetupModalClose, x: cx_x, y: cx_y, w: cx_sz, h: cx_sz });
+
+        fill_rect(&mut pm, mx + 1.0, my + hdr_h, mw - 2.0, 1.0, CARD_BORDER);
+
+        // Three setup step rows
+        let row_h = 72.0 * s;
+        let row_gap = 10.0 * s;
+        let mut sy = my + hdr_h + 16.0 * s;
+        let rx = mx + pad;
+        let rw = mw - pad * 2.0;
+
+        let steps = [
+            ("1", "Turn on permissions", "All toggles start Off. Turn on only what you need.", Some((HitId::SetupGoPermissions, "Permissions", 104.0 * s))),
+            ("2", "Copy connect info", "Paste it into your AI agent. Keep it private.", Some((HitId::CopyConnectInfo, "Copy connect info", 132.0 * s))),
+            ("3", "Click Connect", "Nothing can connect until you press Connect on General.", None),
+        ];
+
+        for (num, title, desc, btn) in steps {
+            render_card(&mut pm, rx, sy, rw, row_h, 12.0 * s, CARD_BG, CARD_BORDER);
+            let b_sz = 26.0 * s;
+            let bx = rx + 14.0 * s;
+            let by = sy + (row_h - b_sz) * 0.5;
+            fill_rrect(&mut pm, bx, by, b_sz, b_sz, b_sz * 0.5, NAV_SELECTED_BG);
+            draw_text_centered(&mut pm, &ctx.fonts, &mut ctx.glyph_cache, 2, 12.5 * s, bx, by, b_sz, b_sz, num, MINT);
+
+            let tx = bx + b_sz + 12.0 * s;
+            let right_reserve = btn.map(|(_, _, w)| w + 22.0 * s).unwrap_or(14.0 * s);
+            let max_tw = (rx + rw - right_reserve - tx).max(120.0 * s);
+            draw_text(&mut pm, &ctx.fonts, &mut ctx.glyph_cache, 2, 13.0 * s, tx, sy + 27.0 * s, title, TEXT_PRIMARY, 0.0, None);
+            let d_lines = wrap_lines(&ctx.fonts, &mut ctx.glyph_cache, 1, 11.2 * s, max_tw, desc);
+            for (li, ln) in d_lines.iter().take(2).enumerate() {
+                draw_text(&mut pm, &ctx.fonts, &mut ctx.glyph_cache, 1, 11.2 * s, tx, sy + 44.0 * s + li as f32 * 14.5 * s, ln, TEXT_MUTED, 0.0, None);
+            }
+
+            if let Some((bid, blbl, bw)) = btn {
+                let bh = 32.0 * s;
+                let btn_x = rx + rw - 12.0 * s - bw;
+                let btn_y = sy + (row_h - bh) * 0.5;
+                let (hb, pb) = get_hit_anim(ctx, bid);
+                draw_button(&mut pm, &mut ctx.hits, &ctx.fonts, &mut ctx.glyph_cache, hb, pb, bid, btn_x, btn_y, bw, bh, 9.0 * s, blbl, 11.5 * s, SECONDARY, SECONDARY_HOVER, SECONDARY_PRESS, TEXT_PRIMARY, Some(SECONDARY_BORDER), true);
+            }
+            sy += row_h + row_gap;
+        }
+
+        // Footer divider + hint + Got it button
+        let ftr_y = my + mh - ftr_h;
+        fill_rect(&mut pm, mx + 1.0, ftr_y, mw - 2.0, 1.0, CARD_BORDER);
+        draw_text(&mut pm, &ctx.fonts, &mut ctx.glyph_cache, 1, 11.0 * s, mx + pad, ftr_y + ftr_h * 0.5 + 4.0 * s, "Reopen anytime from Setup guide", TEXT_MUTED, 0.0, None);
+
+        let gb_w = 104.0 * s;
+        let gb_h = 34.0 * s;
+        let gb_x = mx + mw - pad - gb_w;
+        let gb_y = ftr_y + (ftr_h - gb_h) * 0.5;
+        let (h_gb, p_gb) = get_hit_anim(ctx, HitId::SetupModalClose);
+        draw_button(&mut pm, &mut ctx.hits, &ctx.fonts, &mut ctx.glyph_cache, h_gb, p_gb, HitId::SetupModalClose, gb_x, gb_y, gb_w, gb_h, 10.0 * s, "Got it", 12.5 * s, MINT, MINT_HOVER, MINT_PRESS, MINT_INK, None, true);
     }
 
     // --- In-app What's New Modal (fits cleanly inside 760x534, scrollable) ---
@@ -3150,7 +3212,7 @@ fn blit_pixmap(hwnd: HWND, ctx: &mut UiCtx, pm: &Pixmap) {
     }
     let mut ps: PAINTSTRUCT = unsafe { std::mem::zeroed() };
     unsafe {
-        if !ctx.power_modal_open && !ctx.whats_new_modal_open && !ctx.icon_sidebar.is_null() {
+        if !ctx.power_modal_open && !ctx.setup_modal_open && !ctx.whats_new_modal_open && !ctx.icon_sidebar.is_null() {
             let s = ctx.scale;
             let sz = (24.0 * s).round() as i32;
             let ix = (18.0 * s).round() as i32;
@@ -3225,9 +3287,21 @@ fn handle_click(hwnd: HWND, ctx: &mut UiCtx, id: HitId) {
         HitId::ToggleRevealCode => {
             ctx.code_revealed = !ctx.code_revealed;
         }
-        HitId::ToggleRevealAddrs => {
-            ctx.addrs_revealed = !ctx.addrs_revealed;
+        HitId::OpenSetupGuide => {
+            ctx.setup_modal_open = true;
         }
+        HitId::SetupModalClose => {
+            ctx.setup_modal_open = false;
+            ctx.state.mark_setup_seen();
+        }
+        HitId::SetupGoPermissions => {
+            ctx.setup_modal_open = false;
+            ctx.state.mark_setup_seen();
+            ctx.active_page = Page::Permissions;
+            ctx.page_scroll = 0.0;
+            sync_toggle_targets_from_state(hwnd, ctx);
+        }
+        HitId::SetupModalBody => {}
         HitId::Regenerate => {
             ctx.state.regenerate_code();
             ctx.code_copied_at = None;
@@ -3798,7 +3872,7 @@ unsafe extern "system" fn wndproc(
                                     active = true;
                                 } else if matches!(
                                     ctx.hovered,
-                                    Some(HitId::CopyCodeIcon | HitId::ToggleRevealCode | HitId::ToggleRevealAddrs)
+                                    Some(HitId::CopyCodeIcon | HitId::ToggleRevealCode)
                                 ) {
                                     need_repaint = true;
                                 }
@@ -3931,6 +4005,10 @@ unsafe extern "system" fn wndproc(
                         if let Some(ctx) = g.as_mut() {
                             if ctx.power_modal_open {
                                 ctx.power_modal_open = false;
+                                InvalidateRect(hwnd, std::ptr::null(), 0);
+                            } else if ctx.setup_modal_open {
+                                ctx.setup_modal_open = false;
+                                ctx.state.mark_setup_seen();
                                 InvalidateRect(hwnd, std::ptr::null(), 0);
                             } else if ctx.whats_new_modal_open {
                                 ctx.whats_new_modal_open = false;
@@ -4183,7 +4261,6 @@ unsafe extern "system" fn wndproc(
             if let Some(m) = UI_STATE.get() {
                 if let Ok(mut g) = m.lock() {
                     if let Some(ctx) = g.as_mut() {
-                        ctx.addrs_revealed = false;
                         stop_anim_timer(hwnd, ctx);
                         if !ctx.hbm.is_null() {
                             DeleteObject(ctx.hbm as _);
@@ -4311,7 +4388,6 @@ pub fn create_dashboard_window(state: Arc<AppState>) -> HWND {
         win_h: init_h,
         active_page: Page::General,
         code_revealed: false, // Masked ****** by default
-        addrs_revealed: false, // Masked by default on every open
         code_copied_at: None,
         plug: PlugConnectAnim::new(state.server_running.load(Ordering::SeqCst)),
         page_scroll: 0.0,
@@ -4328,6 +4404,7 @@ pub fn create_dashboard_window(state: Arc<AppState>) -> HWND {
         log_drag_start_y: 0.0,
         log_drag_start_val: 0.0,
         power_modal_open: false,
+        setup_modal_open: !state.cfg.lock().unwrap().setup_seen,
         whats_new_modal_open: false,
         whats_new_scroll: 0.0,
         whats_new_max_scroll: 0.0,
