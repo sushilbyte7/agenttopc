@@ -3,11 +3,13 @@
 //! Never steals keyboard focus (`SW_SHOWNOACTIVATE`), never stacks windows, safely hides
 //! on close (`×`), and auto-hides 2 seconds after the last command finishes unless focused.
 
+use crate::config::save_config;
+use crate::state::AppState;
 use crate::win32::wide;
 use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicIsize, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{DeleteObject, HBRUSH, HDC, HFONT};
@@ -15,14 +17,16 @@ use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DispatchMessageW, GetClientRect, GetForegroundWindow,
-    GetMessageW, KillTimer, LoadCursorW, MoveWindow, PostMessageW, RegisterClassW, SendMessageW,
-    SetTimer, SetWindowPos, SetWindowTextW, ShowWindow, TranslateMessage, HWND_TOPMOST, IDC_ARROW,
-    MSG, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SW_HIDE, SW_SHOWNOACTIVATE, WM_ACTIVATE,
-    WM_CLOSE, WM_DESTROY, WM_SETFONT, WM_SIZE, WM_TIMER, WNDCLASSW, WS_CHILD, WS_OVERLAPPEDWINDOW,
-    WS_VISIBLE, WS_VSCROLL,
+    GetMessageW, GetWindowRect, KillTimer, LoadCursorW, MoveWindow, PostMessageW, RegisterClassW,
+    SendMessageW, SetTimer, SetWindowPos, SetWindowTextW, ShowWindow, SystemParametersInfoW,
+    TranslateMessage, HWND_TOPMOST, IDC_ARROW, MSG, SPI_GETWORKAREA, SWP_NOACTIVATE, SWP_NOMOVE,
+    SWP_NOSIZE, SW_HIDE, SW_SHOWNOACTIVATE, WM_ACTIVATE, WM_CLOSE, WM_DESTROY, WM_SETFONT,
+    WM_SIZE, WM_TIMER, WNDCLASSW, WS_CHILD, WS_OVERLAPPEDWINDOW, WS_VISIBLE, WS_VSCROLL,
 };
 
 const WM_APP_CONSOLE_FLUSH: u32 = 0x8000 + 70;
+const WM_APP_CONSOLE_HIDE: u32 = 0x8000 + 71;
+const WM_EXITSIZEMOVE: u32 = 0x0232;
 const WM_CTLCOLORSTATIC: u32 = 0x0138;
 const WM_CTLCOLOREDIT: u32 = 0x0133;
 const TIMER_HIDE_ID: usize = 1;
@@ -85,6 +89,51 @@ struct SharedQueue {
 }
 
 static SHARED: OnceLock<SharedQueue> = OnceLock::new();
+static APP_STATE: OnceLock<Arc<AppState>> = OnceLock::new();
+
+pub fn set_app_state(state: Arc<AppState>) {
+    let _ = APP_STATE.set(state);
+}
+
+pub fn hide_now() {
+    if let Some(s) = SHARED.get() {
+        let hwnd = *s.hwnd.lock().unwrap();
+        if hwnd != 0 {
+            unsafe {
+                PostMessageW(hwnd as HWND, WM_APP_CONSOLE_HIDE, 0, 0);
+            }
+        }
+    }
+}
+
+fn primary_work_area() -> (i32, i32, i32, i32) {
+    let mut rc: RECT = unsafe { std::mem::zeroed() };
+    let ok = unsafe { SystemParametersInfoW(SPI_GETWORKAREA, 0, &mut rc as *mut _ as _, 0) };
+    if ok != 0 && rc.right > rc.left && rc.bottom > rc.top {
+        (rc.left, rc.top, rc.right, rc.bottom)
+    } else {
+        (0, 0, 1280, 720)
+    }
+}
+
+fn initial_console_rect(saved: Option<[i32; 4]>) -> (i32, i32, i32, i32) {
+    let (wl, wt, wr, wb) = primary_work_area();
+    let wa_w = (wr - wl).max(400);
+    let wa_h = (wb - wt).max(260);
+    if let Some([sx, sy, sw, sh]) = saved {
+        let w = sw.clamp(360, wa_w);
+        let h = sh.clamp(220, wa_h);
+        let x = sx.clamp(wl, (wr - w).max(wl));
+        let y = sy.clamp(wt, (wb - h).max(wt));
+        return (x, y, w, h);
+    }
+    // Default: ~75% width x 72% height of primary work area, centered.
+    let w = ((wa_w as f32) * 0.75).round() as i32;
+    let h = ((wa_h as f32) * 0.72).round() as i32;
+    let x = wl + (wa_w - w) / 2;
+    let y = wt + (wa_h - h) / 2;
+    (x, y, w, h)
+}
 
 fn shared() -> &'static SharedQueue {
     SHARED.get_or_init(|| {
@@ -326,6 +375,36 @@ unsafe extern "system" fn console_wndproc(
             flush_events(hwnd);
             0
         }
+        WM_APP_CONSOLE_HIDE => {
+            if let Ok(mut g) = win_state().lock() {
+                if let Some(st) = g.as_mut() {
+                    st.user_focused = false;
+                    set_hide_timer(hwnd, st, false);
+                }
+            }
+            ShowWindow(hwnd, SW_HIDE);
+            0
+        }
+        WM_EXITSIZEMOVE => {
+            let mut wr = RECT {
+                left: 0,
+                top: 0,
+                right: 0,
+                bottom: 0,
+            };
+            if GetWindowRect(hwnd, &mut wr) != 0 {
+                let w = wr.right - wr.left;
+                let h = wr.bottom - wr.top;
+                if w >= 320 && h >= 180 {
+                    if let Some(app) = APP_STATE.get() {
+                        let mut cfg = app.cfg.lock().unwrap();
+                        cfg.console_rect = Some([wr.left, wr.top, w, h]);
+                        save_config(&cfg);
+                    }
+                }
+            }
+            0
+        }
         WM_SIZE => {
             let edit = EDIT_HWND.load(Ordering::Relaxed) as HWND;
             if !edit.is_null() {
@@ -429,15 +508,20 @@ fn run_window_thread() {
         };
         RegisterClassW(&wc);
 
+        let saved_rect = APP_STATE
+            .get()
+            .and_then(|s| s.cfg.lock().unwrap().console_rect);
+        let (init_x, init_y, init_w, init_h) = initial_console_rect(saved_rect);
+
         let hwnd = CreateWindowExW(
             0,
             cls.as_ptr(),
             wide("AgentToPC - Running command").as_ptr(),
             WS_OVERLAPPEDWINDOW,
-            120,
-            120,
-            760,
-            340,
+            init_x,
+            init_y,
+            init_w,
+            init_h,
             std::ptr::null_mut(),
             std::ptr::null_mut(),
             hinst,
@@ -458,7 +542,7 @@ fn run_window_thread() {
 
         let dpi = GetDpiForWindow(hwnd);
         let scale = if dpi > 0 { dpi as f32 / 96.0 } else { 1.0 };
-        let font_h = -(13.5 * scale).round() as i32;
+        let font_h = -(15.0 * scale).round() as i32;
         let font_name = wide("Consolas");
         let font = CreateFontW(
             font_h,

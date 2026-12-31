@@ -1,5 +1,5 @@
 use crate::config::{
-    config_path, default_approved_folder, exe_dir, load_config, new_pairing_code,
+    config_path, default_approved_folder, exe_dir, load_config_checked, new_pairing_code,
     old_appdata_config_paths, save_config, Config,
 };
 use std::collections::{HashMap, VecDeque};
@@ -150,6 +150,8 @@ pub struct AppState {
     pub started_hidden: AtomicBool,
     /// Live action label shown on the notch in Visible mode (cleared after brief hold).
     pub current_action: Mutex<Option<(String, Instant)>>,
+    /// Warning surfaced in UI/log if existing config file was damaged on load (file left untouched).
+    pub config_warning: Mutex<Option<String>>,
 }
 
 pub const WM_APP_REFRESH: u32 = 0x8000 + 42;
@@ -160,7 +162,7 @@ pub const WM_APP_SHOW_UPDATE: u32 = 0x8000 + 46;
 
 impl AppState {
     pub fn new() -> Arc<Self> {
-        let cfg = load_config();
+        let (cfg, warn) = load_config_checked();
         Arc::new(Self {
             cfg: Mutex::new(cfg),
             server_running: AtomicBool::new(false),
@@ -195,6 +197,7 @@ impl AppState {
             cached_release_notes: Mutex::new(None),
             started_hidden: AtomicBool::new(false),
             current_action: Mutex::new(None),
+            config_warning: Mutex::new(warn),
         })
     }
 
@@ -272,6 +275,99 @@ impl AppState {
                 let _ = remove_file(p);
             }
         }
+    }
+
+    /// Stop server and turn EVERY permission OFF without rotating pairing code (notch red Stop).
+    pub fn stop_without_rotate(&self, source: &str) {
+        self.sharing_paused.store(false, Ordering::SeqCst);
+        {
+            let mut cfg = self.cfg.lock().unwrap();
+            for key in [
+                "files",
+                "apps",
+                "device",
+                "screen_control",
+                "screen_sharing",
+                "power",
+                "shell",
+            ] {
+                cfg.permissions.set(key, false);
+            }
+            save_config(&cfg);
+        }
+        crate::server::stop_server(self);
+        self.clear_frame();
+        self.log(format!(
+            "STOPPED ({}): server stopped, all permissions OFF (pairing code unchanged).",
+            source
+        ));
+        self.notify_border();
+        self.notify_pill();
+        self.notify_ui(WM_APP_REFRESH);
+    }
+
+    /// Saves current enabled permissions as a reusable preset (never includes `power`).
+    pub fn save_permission_preset(&self) -> usize {
+        let mut cfg = self.cfg.lock().unwrap();
+        let mut preset = cfg.permissions.clone();
+        preset.power = false; // Remote Power always requires its red confirmation popup.
+        let count = [
+            preset.screen_sharing,
+            preset.screen_control,
+            preset.files,
+            preset.apps,
+            preset.device,
+            preset.shell,
+        ]
+        .iter()
+        .filter(|&&b| b)
+        .count();
+        cfg.saved_preset = Some(preset);
+        save_config(&cfg);
+        drop(cfg);
+        self.log(format!("Saved permission preset ({} toggles).", count));
+        self.notify_ui(WM_APP_REFRESH);
+        count
+    }
+
+    /// Applies saved permission preset in one click (never turns `power` ON).
+    pub fn apply_permission_preset(&self) -> Option<usize> {
+        let (count, sharing_on) = {
+            let mut cfg = self.cfg.lock().unwrap();
+            let preset = cfg.saved_preset.clone()?;
+            for key in [
+                "screen_sharing",
+                "screen_control",
+                "files",
+                "apps",
+                "device",
+                "shell",
+            ] {
+                cfg.permissions.set(key, preset.get(key));
+            }
+            let c = [
+                preset.screen_sharing,
+                preset.screen_control,
+                preset.files,
+                preset.apps,
+                preset.device,
+                preset.shell,
+            ]
+            .iter()
+            .filter(|&&b| b)
+            .count();
+            save_config(&cfg);
+            (c, cfg.permissions.screen_sharing)
+        };
+        if !sharing_on {
+            self.sharing_paused.store(false, Ordering::SeqCst);
+            self.clear_frame();
+        }
+        self.log(format!("Applied permission preset ({} toggles).", count));
+        self.notify_border();
+        self.notify_pill();
+        self.notify_ui(WM_APP_REFRESH);
+        Some(count)
     }
 
     /// Turn EVERY permission OFF, clear paused, stop server, clear frames, and rotate pairing code.

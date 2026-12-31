@@ -1,4 +1,3 @@
-use crate::config::save_config;
 use crate::state::{AppState, WM_APP_PILL_SYNC};
 use crate::ui::{FONT_BODY_BOLD_BYTES, FONT_BODY_BYTES, FONT_DISPLAY_BYTES};
 use crate::win32::{screen_size, wide};
@@ -89,11 +88,28 @@ const BREATH_DEPTH: f32 = 0.13; // ~13% subtle opacity variation (Active only)
 // Spring parameters (UI feedback + panel expand)
 const FEEDBACK_OMEGA: f32 = 32.0;
 const FEEDBACK_ZETA: f32 = 1.0;
-const PANEL_OPEN_OMEGA: f32 = 15.0;
-const PANEL_OPEN_ZETA: f32 = 0.78;
+const PANEL_OPEN_OMEGA: f32 = 16.0;
+const PANEL_OPEN_ZETA: f32 = 1.0; // critically damped: zero overshoot / height bounce
 const PANEL_CLOSE_OMEGA: f32 = 19.0;
 const PANEL_CLOSE_ZETA: f32 = 1.0;
 const PRESS_SHRINK: f32 = 0.06;
+const RETURN_IDLE_SECS: f32 = 5.0;
+const RETURN_GLIDE_SECS: f32 = 0.52;
+const HOVER_CLOSE_GRACE_SECS: f32 = 0.25;
+const WM_MOUSELEAVE: u32 = 0x02A3;
+const TME_LEAVE: u32 = 0x0000_0002;
+
+#[repr(C)]
+struct TrackMouseEventStruct {
+    cb_size: u32,
+    dw_flags: u32,
+    hwnd_track: HWND,
+    dw_hover_time: u32,
+}
+
+extern "system" {
+    fn TrackMouseEvent(lp: *mut TrackMouseEventStruct) -> i32;
+}
 
 #[derive(Clone, Copy)]
 struct SpringVal {
@@ -214,6 +230,17 @@ struct PillCtx {
     drag_moved: bool,
     drag_start_pt_x: i32,
     drag_start_win_x: i32,
+    /// Smooth 5s idle return to top-center (0.5).
+    return_wait_since: Option<Instant>,
+    return_anim: Option<(Instant, f32)>,
+    /// Hover-tracking for chevron auto-expand with 250ms grace close.
+    tracking_leave: bool,
+    cursor_inside: bool,
+    hover_close_at: Option<Instant>,
+    chev_click_suppressed: bool,
+    /// Cached signed distance map for the layered surface to avoid sqrt() per breathing frame.
+    sd_cache: Vec<f32>,
+    sd_cache_key: (i32, i32, i32),
     timer_ms: u32,
     last_tick: Instant,
     hdc_mem: *mut core::ffi::c_void,
@@ -346,10 +373,19 @@ fn desired_timer_ms(ctx: &PillCtx) -> u32 {
             .as_ref()
             .map(|(_, at)| at.elapsed().as_secs_f32() < 1.35)
             .unwrap_or(false);
-    if show_anim || pause_anim || ui_anim || has_live_action {
+    let has_return_wait = ctx.return_wait_since.is_some();
+    let has_return_anim = ctx.return_anim.is_some();
+    let has_hover_close = ctx.hover_close_at.is_some();
+    if show_anim
+        || pause_anim
+        || ui_anim
+        || has_live_action
+        || has_return_anim
+        || has_hover_close
+    {
         return ANIM_TICK_MS;
     }
-    if ctx.visible && ctx.show_target > 0.5 && target_mix < 0.5 {
+    if ctx.visible && ctx.show_target > 0.5 && (target_mix < 0.5 || has_return_wait) {
         return BREATH_TICK_MS;
     }
     0
@@ -1081,12 +1117,16 @@ fn render_notch(ctx: &mut PillCtx) -> Option<Pixmap> {
 }
 
 fn push_layered(hwnd: HWND, ctx: &mut PillCtx, pm: &Pixmap) {
-    let w = pm.width() as i32;
-    let h = pm.height() as i32;
-    ensure_surface(ctx, w, h);
+    // Always use a single pre-allocated max-height DIB surface so expanding/collapsing never reallocates.
+    let (surf_w, surf_h) = max_surface_dims(ctx.scale);
+    ensure_surface(ctx, surf_w, surf_h);
     if ctx.bits.is_null() {
         return;
     }
+    let pm_w = pm.width() as i32;
+    let pm_h = pm.height() as i32;
+    let w = surf_w;
+    let h = surf_h;
     let show_eased = morph_ease(ctx.show_t);
     let pause_eased = smoothstep(ctx.pause_mix);
     let breath_mul = breath_factor(ctx.breath_t, pause_eased);
@@ -1101,14 +1141,40 @@ fn push_layered(hwnd: HWND, ctx: &mut PillCtx, pm: &Pixmap) {
     let wf = w as f32;
     let body_h = ctx.body_h;
 
+    // Cache signed-distance grid when body_h is unchanged (breathing scales alpha with zero sqrt() cost).
+    let cache_key = (w, h, (body_h * 4.0).round() as i32);
+    if ctx.sd_cache_key != cache_key || ctx.sd_cache.len() != (w * h) as usize {
+        ctx.sd_cache.resize((w * h) as usize, 0.0);
+        for y in 0..h {
+            let py = y as f32 + 0.5;
+            let row = (y * w) as usize;
+            for x in 0..w {
+                let px = x as f32 + 0.5;
+                ctx.sd_cache[row + x as usize] =
+                    notch_silhouette_sd(px, py, wf, body_h, bezel_h, shoulder_r, bot_r, glow_pad);
+            }
+        }
+        ctx.sd_cache_key = cache_key;
+    }
+
+    let active_rows = pm_h.min(h);
     let src = pm.data();
     let dst = unsafe { std::slice::from_raw_parts_mut(ctx.bits, (w * h) as usize) };
     for y in 0..h {
-        let py = y as f32 + 0.5;
         let row = (y * w) as usize;
+        if y >= active_rows {
+            // Keep unused rows below current notch height strictly transparent for click-through.
+            for x in 0..w as usize {
+                dst[row + x] = 0;
+            }
+            continue;
+        }
         for x in 0..w {
-            let px = x as f32 + 0.5;
-            let sd = notch_silhouette_sd(px, py, wf, body_h, bezel_h, shoulder_r, bot_r, glow_pad);
+            if x >= pm_w {
+                dst[row + x as usize] = 0;
+                continue;
+            }
+            let sd = ctx.sd_cache[row + x as usize];
 
             // Opaque notch/shoulder/bezel coverage
             let notch_cov = (0.5 - sd).clamp(0.0, 1.0) * show_eased;
@@ -1129,7 +1195,7 @@ fn push_layered(hwnd: HWND, ctx: &mut PillCtx, pm: &Pixmap) {
             }
 
             // Porter-Duff source-over: opaque notch (#0b0b0c + controls) over soft glow
-            let i = (row + x as usize) * 4;
+            let i = ((y * pm_w + x) * 4) as usize;
             let nr = src[i] as f32 / 255.0;
             let ng = src[i + 1] as f32 / 255.0;
             let nb = src[i + 2] as f32 / 255.0;
@@ -1195,9 +1261,15 @@ fn find_hit(hits: &[HitRect], x: f32, y: f32) -> Option<HitId> {
     None
 }
 
+fn max_surface_dims(scale: f32) -> (i32, i32) {
+    let w = (WIN_BASE_W * scale).round() as i32;
+    let h = ((NOTCH_H + PANEL_EXTRA_H + GLOW_PAD) * scale).round() as i32;
+    (w, h)
+}
+
 fn target_dims(ctx: &PillCtx) -> (i32, i32, f32) {
     let s = ctx.scale;
-    let body_h = (NOTCH_H + PANEL_EXTRA_H * ctx.expand_anim.pos.clamp(0.0, 1.05)) * s;
+    let body_h = (NOTCH_H + PANEL_EXTRA_H * ctx.expand_anim.pos.clamp(0.0, 1.0)) * s;
     let body_h = body_h.max(NOTCH_H * s);
     let w = (WIN_BASE_W * s).round() as i32;
     let h = (body_h + GLOW_PAD * s).round() as i32;
@@ -1272,10 +1344,14 @@ fn handle_click(hwnd: HWND, ctx: &mut PillCtx, id: HitId) {
     match id {
         HitId::NotchBody | HitId::ChevronBtn => {
             ctx.expanded = !ctx.expanded;
+            ctx.hover_close_at = None;
             if ctx.expanded {
+                ctx.chev_click_suppressed = false;
                 ctx.expand_anim
                     .set_target(1.0, PANEL_OPEN_OMEGA, PANEL_OPEN_ZETA);
             } else {
+                // Prevent immediate hover re-open while cursor is still parked on chevron.
+                ctx.chev_click_suppressed = true;
                 ctx.expand_anim
                     .set_target(0.0, PANEL_CLOSE_OMEGA, PANEL_CLOSE_ZETA);
             }
@@ -1289,7 +1365,8 @@ fn handle_click(hwnd: HWND, ctx: &mut PillCtx, id: HitId) {
             }
         }
         HitId::StopBtn => {
-            ctx.state.emergency_disconnect("top notch stop");
+            // Notch red Stop turns all permissions OFF and stops the server WITHOUT rotating pairing code.
+            ctx.state.stop_without_rotate("top notch stop");
         }
         HitId::PanelOpenDash => {
             let dash = *ctx.state.ui_hwnd.lock().unwrap();
@@ -1302,12 +1379,6 @@ fn handle_click(hwnd: HWND, ctx: &mut PillCtx, id: HitId) {
             }
         }
     }
-}
-
-fn persist_notch_x(state: &AppState, ratio: f32) {
-    let mut cfg = state.cfg.lock().unwrap();
-    cfg.notch_x = ratio.clamp(0.0, 1.0);
-    save_config(&cfg);
 }
 
 unsafe extern "system" fn pill_wndproc(
@@ -1439,6 +1510,56 @@ unsafe extern "system" fn pill_wndproc(
                                 }
                             }
 
+                            // Hover-leave grace close (~250ms) so moving from chevron to Pause/Open dashboard never snaps shut.
+                            if let Some(left_at) = ctx.hover_close_at {
+                                if ctx.cursor_inside || ctx.drag_active {
+                                    ctx.hover_close_at = None;
+                                } else if left_at.elapsed().as_secs_f32() >= HOVER_CLOSE_GRACE_SECS {
+                                    ctx.hover_close_at = None;
+                                    if ctx.expanded {
+                                        ctx.expanded = false;
+                                        ctx.expand_anim.set_target(
+                                            0.0,
+                                            PANEL_CLOSE_OMEGA,
+                                            PANEL_CLOSE_ZETA,
+                                        );
+                                        dirty = true;
+                                    }
+                                }
+                            }
+
+                            // 5s idle auto-return to center (0.5), paused while dragging/hovering/expanded.
+                            let interacting = ctx.drag_active || ctx.cursor_inside || ctx.expanded;
+                            if interacting {
+                                if ctx.return_wait_since.is_some() {
+                                    ctx.return_wait_since = Some(now);
+                                }
+                            } else if ctx.return_anim.is_none() {
+                                if let Some(since) = ctx.return_wait_since {
+                                    if (ctx.notch_x_ratio - 0.5).abs() <= 0.002 {
+                                        ctx.return_wait_since = None;
+                                    } else if now.duration_since(since).as_secs_f32() >= RETURN_IDLE_SECS {
+                                        ctx.return_wait_since = None;
+                                        ctx.return_anim = Some((now, ctx.notch_x_ratio));
+                                    }
+                                }
+                            }
+                            if let Some((start_at, start_ratio)) = ctx.return_anim {
+                                let t = (now.duration_since(start_at).as_secs_f32() / RETURN_GLIDE_SECS)
+                                    .clamp(0.0, 1.0);
+                                let eased = morph_ease(t);
+                                let next_ratio = start_ratio + (0.5 - start_ratio) * eased;
+                                ctx.notch_x_ratio = next_ratio;
+                                let (sw, _sh) = screen_size();
+                                ctx.pos_x = notch_pos_x(sw, ctx.win_w, ctx.scale, next_ratio);
+                                dirty = true;
+                                if t >= 1.0 {
+                                    ctx.notch_x_ratio = 0.5;
+                                    ctx.pos_x = notch_pos_x(sw, ctx.win_w, ctx.scale, 0.5);
+                                    ctx.return_anim = None;
+                                }
+                            }
+
                             // Expand/collapse dashboard row spring
                             if !ctx.expand_anim.is_settled() {
                                 ctx.expand_anim.step(dt);
@@ -1474,13 +1595,50 @@ unsafe extern "system" fn pill_wndproc(
             }
             0
         }
+        WM_MOUSELEAVE => {
+            if let Some(m) = PILL_STATE.get() {
+                if let Ok(mut g) = m.lock() {
+                    if let Some(ctx) = g.as_mut() {
+                        ctx.tracking_leave = false;
+                        ctx.cursor_inside = false;
+                        ctx.chev_click_suppressed = false;
+                        let p = ctx.pressed;
+                        set_hover_press(hwnd, ctx, None, p);
+                        if ctx.expanded {
+                            ctx.hover_close_at = Some(Instant::now());
+                            set_timer_ms(hwnd, ctx, ANIM_TICK_MS);
+                        }
+                        if (ctx.notch_x_ratio - 0.5).abs() > 0.002 && !ctx.drag_active {
+                            ctx.return_wait_since = Some(Instant::now());
+                        }
+                        repaint_now(hwnd, ctx);
+                    }
+                }
+            }
+            0
+        }
         WM_MOUSEMOVE => {
             let x = (lparam & 0xFFFF) as i16 as f32;
             let y = ((lparam >> 16) & 0xFFFF) as i16 as f32;
             if let Some(m) = PILL_STATE.get() {
                 if let Ok(mut g) = m.lock() {
                     if let Some(ctx) = g.as_mut() {
+                        if !ctx.tracking_leave {
+                            let mut tme = TrackMouseEventStruct {
+                                cb_size: std::mem::size_of::<TrackMouseEventStruct>() as u32,
+                                dw_flags: TME_LEAVE,
+                                hwnd_track: hwnd,
+                                dw_hover_time: 0,
+                            };
+                            TrackMouseEvent(&mut tme);
+                            ctx.tracking_leave = true;
+                        }
+                        ctx.cursor_inside = true;
+                        ctx.hover_close_at = None;
+
                         if ctx.drag_active {
+                            ctx.return_anim = None;
+                            ctx.return_wait_since = None;
                             let mut pt = POINT { x: 0, y: 0 };
                             GetCursorPos(&mut pt);
                             let dx = pt.x - ctx.drag_start_pt_x;
@@ -1503,6 +1661,14 @@ unsafe extern "system" fn pill_wndproc(
                             }
                         } else {
                             let h = find_hit(&ctx.hits, x, y);
+                            if h != Some(HitId::ChevronBtn) {
+                                ctx.chev_click_suppressed = false;
+                            }
+                            if h == Some(HitId::ChevronBtn) && !ctx.expanded && !ctx.chev_click_suppressed {
+                                ctx.expanded = true;
+                                ctx.expand_anim.set_target(1.0, PANEL_OPEN_OMEGA, PANEL_OPEN_ZETA);
+                                set_timer_ms(hwnd, ctx, ANIM_TICK_MS);
+                            }
                             if h != ctx.hovered {
                                 let p = ctx.pressed;
                                 set_hover_press(hwnd, ctx, h, p);
@@ -1531,6 +1697,9 @@ unsafe extern "system" fn pill_wndproc(
                             let mut wr: RECT = std::mem::zeroed();
                             GetCursorPos(&mut pt);
                             GetWindowRect(hwnd, &mut wr);
+                            // Grabbing during glide cancels return immediately.
+                            ctx.return_anim = None;
+                            ctx.return_wait_since = None;
                             ctx.drag_active = true;
                             ctx.drag_moved = false;
                             ctx.drag_start_pt_x = pt.x;
@@ -1548,7 +1717,6 @@ unsafe extern "system" fn pill_wndproc(
             let x = (lparam & 0xFFFF) as i16 as f32;
             let y = ((lparam >> 16) & 0xFFFF) as i16 as f32;
             ReleaseCapture();
-            let mut save_ratio: Option<(Arc<AppState>, f32)> = None;
             if let Some(m) = PILL_STATE.get() {
                 if let Ok(mut g) = m.lock() {
                     if let Some(ctx) = g.as_mut() {
@@ -1559,7 +1727,12 @@ unsafe extern "system" fn pill_wndproc(
                         let now_hit = find_hit(&ctx.hits, x, y);
                         set_hover_press(hwnd, ctx, now_hit, None);
                         if moved {
-                            save_ratio = Some((ctx.state.clone(), ctx.notch_x_ratio));
+                            // Start 5s idle return timer (never persist dragged notch_x).
+                            if (ctx.notch_x_ratio - 0.5).abs() > 0.002 {
+                                ctx.return_wait_since = Some(Instant::now());
+                                let want = desired_timer_ms(ctx);
+                                set_timer_ms(hwnd, ctx, want);
+                            }
                         } else if let Some(id) = was {
                             if now_hit == Some(id) {
                                 handle_click(hwnd, ctx, id);
@@ -1568,9 +1741,6 @@ unsafe extern "system" fn pill_wndproc(
                         repaint_now(hwnd, ctx);
                     }
                 }
-            }
-            if let Some((st, ratio)) = save_ratio {
-                persist_notch_x(&st, ratio);
             }
             0
         }
@@ -1608,7 +1778,8 @@ pub fn create_pill_window(state: Arc<AppState>) -> HWND {
         body_bold: Font::from_bytes(FONT_BODY_BOLD_BYTES, opts).expect("Inter-Bold font"),
     };
     let paused = state.sharing_paused.load(Ordering::SeqCst);
-    let saved_ratio = state.cfg.lock().unwrap().notch_x.clamp(0.0, 1.0);
+    // Always start centered on launch (0.5); dragged position auto-returns after 5s.
+    let saved_ratio = 0.5_f32;
 
     let (sw, _sh) = screen_size();
     let init_w = WIN_BASE_W as i32;
@@ -1641,6 +1812,14 @@ pub fn create_pill_window(state: Arc<AppState>) -> HWND {
         drag_moved: false,
         drag_start_pt_x: 0,
         drag_start_win_x: init_x,
+        return_wait_since: None,
+        return_anim: None,
+        tracking_leave: false,
+        cursor_inside: false,
+        hover_close_at: None,
+        chev_click_suppressed: false,
+        sd_cache: Vec::new(),
+        sd_cache_key: (0, 0, 0),
         timer_ms: 0,
         last_tick: Instant::now(),
         hdc_mem: std::ptr::null_mut(),

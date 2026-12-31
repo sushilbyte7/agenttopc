@@ -106,6 +106,10 @@ fn main() {
     });
     updater::cleanup_old_exe();
     let state = AppState::new();
+    console_view::set_app_state(state.clone());
+    if let Some(warn) = state.config_warning.lock().unwrap().clone() {
+        state.log(format!("WARNING: {}", warn));
+    }
     state.started_hidden.store(started_hidden, Ordering::SeqCst);
     // Migrate legacy autostart entry names; create AgentToPCAgent only if enabled.
     config::migrate_autostart(&state.cfg.lock().unwrap());

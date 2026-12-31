@@ -101,6 +101,12 @@ pub struct Config {
     /// Defaults to true when deserializing older configs (upgrade safe); fresh installs start at false.
     #[serde(default = "default_true")]
     pub has_connected: bool,
+    /// Saved permission preset (never enables `power`). Applied in one click from Permissions page.
+    #[serde(default)]
+    pub saved_preset: Option<Permissions>,
+    /// Saved [x, y, w, h] for the Visible terminal viewer window.
+    #[serde(default)]
+    pub console_rect: Option<[i32; 4]>,
     /// Preserve any unknown non-legacy keys from Python config without error.
     #[serde(flatten)]
     pub extra: HashMap<String, Value>,
@@ -173,6 +179,8 @@ impl Default for Config {
             visible_mode: false,
             setup_seen: false,
             has_connected: false,
+            saved_preset: None,
+            console_rect: None,
             extra: HashMap::new(),
         }
     }
@@ -262,37 +270,101 @@ pub fn resolve_approved_folder(current: &str, old_folders: &[PathBuf], new_defau
     trimmed.to_string()
 }
 
-pub fn load_config() -> Config {
+/// Extracts a `"pairing_code"` value from a partially corrupted JSON string if possible,
+/// so a truncated config never forces a silent rotation.
+fn recover_pairing_code_from_raw(raw: &str) -> Option<String> {
+    let key = "\"pairing_code\"";
+    let idx = raw.find(key)?;
+    let rest = raw[idx + key.len()..].trim_start();
+    let rest = rest.strip_prefix(':')?.trim_start();
+    let rest = rest.strip_prefix('"')?;
+    let end = rest.find('"')?;
+    let code = rest[..end].trim();
+    if code.len() == 6 && code.chars().all(|c| c.is_ascii_digit()) {
+        Some(code.to_string())
+    } else {
+        None
+    }
+}
+
+pub fn load_config_checked() -> (Config, Option<String>) {
     let path = config_path();
     let legacy = legacy_config_path();
     let mut old_candidates = old_appdata_config_paths();
     old_candidates.push(legacy);
 
-    // One-time config migration so pairing code, settings, permissions, folder, and notch_x survive rename.
+    // One-time config migration so pairing code, settings, permissions, folder survive rename.
     let _migrated = migrate_config_file(&path, &old_candidates);
 
     let mut cfg = Config::default();
     let mut needs_save = false;
-    if let Ok(raw) = fs::read_to_string(&path) {
-        if let Ok(Value::Object(mut obj)) = serde_json::from_str::<Value>(&raw) {
-            for k in LEGACY_REMOVED_KEYS {
-                if obj.remove(*k).is_some() {
-                    needs_save = true;
+    let mut warning: Option<String> = None;
+    let file_existed = path.exists();
+    if file_existed {
+        match fs::read_to_string(&path) {
+            Ok(raw) => {
+                let trimmed = raw.trim_start_matches('\u{FEFF}');
+                match serde_json::from_str::<Value>(trimmed) {
+                    Ok(Value::Object(mut obj)) => {
+                        for k in LEGACY_REMOVED_KEYS {
+                            if obj.remove(*k).is_some() {
+                                needs_save = true;
+                            }
+                        }
+                        match serde_json::from_value::<Config>(Value::Object(obj)) {
+                            Ok(mut parsed) => {
+                                for k in LEGACY_REMOVED_KEYS {
+                                    parsed.extra.remove(*k);
+                                }
+                                if parsed.pairing_code.is_empty() {
+                                    parsed.pairing_code = new_pairing_code();
+                                    needs_save = true;
+                                }
+                                if parsed.port == 0 {
+                                    parsed.port = DEFAULT_PORT;
+                                    needs_save = true;
+                                }
+                                cfg = parsed;
+                            }
+                            Err(_) => {
+                                // Preserve existing file on disk — never silently overwrite with a new random code.
+                                cfg.setup_seen = true;
+                                cfg.has_connected = true;
+                                if let Some(recovered) = recover_pairing_code_from_raw(trimmed) {
+                                    cfg.pairing_code = recovered;
+                                }
+                                warning = Some(
+                                    "Config file has invalid fields; kept on disk unchanged. Please check bridge_config.json."
+                                        .to_string(),
+                                );
+                            }
+                        }
+                    }
+                    _ => {
+                        // Truncated or corrupted JSON: preserve file untouched, recover code if readable.
+                        cfg.setup_seen = true;
+                        cfg.has_connected = true;
+                        if let Some(recovered) = recover_pairing_code_from_raw(trimmed) {
+                            cfg.pairing_code = recovered;
+                            warning = Some(
+                                "Config file was damaged; recovered pairing code and left the file untouched."
+                                    .to_string(),
+                            );
+                        } else {
+                            warning = Some(
+                                "Config file was damaged and could not be read; left untouched on disk (not overwritten)."
+                                    .to_string(),
+                            );
+                        }
+                    }
                 }
             }
-            if let Ok(mut parsed) = serde_json::from_value::<Config>(Value::Object(obj)) {
-                for k in LEGACY_REMOVED_KEYS {
-                    parsed.extra.remove(*k);
-                }
-                if parsed.pairing_code.is_empty() {
-                    parsed.pairing_code = new_pairing_code();
-                    needs_save = true;
-                }
-                if parsed.port == 0 {
-                    parsed.port = DEFAULT_PORT;
-                    needs_save = true;
-                }
-                cfg = parsed;
+            Err(_) => {
+                cfg.setup_seen = true;
+                cfg.has_connected = true;
+                warning = Some(
+                    "Config file could not be opened; left untouched on disk.".to_string(),
+                );
             }
         }
     }
@@ -304,16 +376,19 @@ pub fn load_config() -> Config {
     let resolved = resolve_approved_folder(&cfg.approved_folder, &old_folders, &new_folder);
     if resolved != cfg.approved_folder {
         cfg.approved_folder = resolved;
-        needs_save = true;
+        if warning.is_none() {
+            needs_save = true;
+        }
     }
     if !Path::new(&cfg.approved_folder).exists() {
         let _ = fs::create_dir_all(&cfg.approved_folder);
     }
 
-    if needs_save || !path.exists() {
+    // Never overwrite a damaged existing config file!
+    if warning.is_none() && (needs_save || !file_existed) {
         save_config(&cfg);
     }
-    cfg
+    (cfg, warning)
 }
 
 pub fn save_config(cfg: &Config) {
@@ -329,7 +404,19 @@ pub fn save_config(cfg: &Config) {
         val.remove(*k);
     }
     if let Ok(json) = serde_json::to_string_pretty(&Value::Object(val)) {
-        let _ = fs::write(&path, json);
+        // Atomic write: write to temp file in the same folder, sync, then rename over target.
+        let tmp_path = path.with_extension("json.tmp");
+        if let Ok(mut f) = fs::File::create(&tmp_path) {
+            use std::io::Write;
+            if f.write_all(json.as_bytes()).is_ok() && f.sync_all().is_ok() {
+                drop(f);
+                if fs::rename(&tmp_path, &path).is_err() {
+                    let _ = fs::remove_file(&tmp_path);
+                }
+            } else {
+                let _ = fs::remove_file(&tmp_path);
+            }
+        }
     }
 }
 
@@ -454,5 +541,16 @@ mod tests {
         let fresh = Config::default();
         assert!(!fresh.setup_seen, "fresh config must auto-open first-run modal");
         assert!(!fresh.has_connected, "fresh config must start with has_connected false");
+    }
+
+    #[test]
+    fn recover_pairing_code_from_truncated_json() {
+        let truncated = r#"{"pairing_code": "482913", "port": 876"#;
+        assert_eq!(
+            recover_pairing_code_from_raw(truncated),
+            Some("482913".to_string())
+        );
+        assert_eq!(recover_pairing_code_from_raw(r#"{"port":876"#), None);
+        assert_eq!(recover_pairing_code_from_raw(r#"{"pairing_code":"abc"}"#), None);
     }
 }

@@ -100,9 +100,9 @@ const PROG_FILL: (u8, u8, u8, u8) = (47, 107, 85, 255); // #2f6b55
 const DISABLED_BG: (u8, u8, u8, u8) = (28, 32, 35, 145);
 const DISABLED_FG: (u8, u8, u8, u8) = (126, 134, 138, 170);
 
-// Compact window layout: default width = locked min width; default/min height fits all 7 Permissions rows cleanly.
-const BASE_CLIENT_W: f32 = 760.0;
-const BASE_CLIENT_H: f32 = 534.0;
+// Spacious default window (880x620 logical) with smaller min size (760x534 logical); clamped to work area.
+const BASE_CLIENT_W: f32 = 880.0;
+const BASE_CLIENT_H: f32 = 620.0;
 const SIDEBAR_W: f32 = 216.0;
 const CAPTION_H: f32 = 34.0;
 const MIN_WIN_W: f32 = 760.0;
@@ -486,6 +486,8 @@ enum HitId {
     LogScrollbar,
     PageScrollbar,
     Perm(&'static str),
+    SavePreset,
+    ApplyPreset,
     ChangeFolder,
     ResetFolder,
     PowerCancel,
@@ -1936,6 +1938,15 @@ fn render_page_content(ctx: &mut UiCtx, cw: u32, ch: u32, s: f32, main_x_abs: f3
             );
             y += 56.0 * s;
 
+            // Surface warning if existing config file was damaged/truncated on load (preserved untouched).
+            if let Some(warn) = ctx.state.config_warning.lock().unwrap().clone() {
+                let wh = 34.0 * s;
+                render_card(&mut pm, pad_x, y, iw, wh, 10.0 * s, DANGER_ROW_BG, DANGER_OUTLINE);
+                let short_w = fit_path_ellipsis(&ctx.fonts, &mut ctx.glyph_cache, 1, 11.0 * s, &warn, iw - 28.0 * s);
+                draw_text(&mut pm, &ctx.fonts, &mut ctx.glyph_cache, 1, 11.0 * s, pad_x + 14.0 * s, y + 21.0 * s, &short_w, DANGER_TEXT, 0.0, None);
+                y += wh + 10.0 * s;
+            }
+
             // --- Pairing code card (compact, no address lines; Copy connect info + Setup guide) ---
             let card_h = 128.0 * s;
             render_card(&mut pm, pad_x, y, iw, card_h, 14.0 * s, CARD_BG, CARD_BORDER);
@@ -2357,7 +2368,73 @@ fn render_page_content(ctx: &mut UiCtx, cw: u32, ch: u32, s: f32, main_x_abs: f3
             let note = "All toggles default OFF";
             let nw = measure_text(&ctx.fonts, &mut ctx.glyph_cache, 1, 12.0 * s, note, 0.0);
             draw_text(&mut pm, &ctx.fonts, &mut ctx.glyph_cache, 1, 12.0 * s, pad_x + iw - nw, y + 24.0 * s, note, TEXT_MUTED, 0.0, None);
-            y += 42.0 * s;
+            y += 40.0 * s;
+
+            // Compact one-click preset bar (excludes Remote Power — its red warning always applies)
+            let saved_preset = ctx.state.cfg.lock().unwrap().saved_preset.clone();
+            let preset_h = 42.0 * s;
+            render_card(&mut pm, pad_x, y, iw, preset_h, 12.0 * s, CARD_BG, CARD_BORDER);
+            let pr_label = match &saved_preset {
+                Some(p) => {
+                    let mut names = Vec::new();
+                    for (k, lbl) in [
+                        ("screen_sharing", "Sharing"),
+                        ("screen_control", "Control"),
+                        ("files", "Files"),
+                        ("apps", "Apps"),
+                        ("device", "Device"),
+                        ("shell", "Shell"),
+                    ] {
+                        if p.get(k) {
+                            names.push(lbl);
+                        }
+                    }
+                    if names.is_empty() {
+                        "Preset: none ON (excludes Power)".to_string()
+                    } else {
+                        format!("Preset: {}", names.join(", "))
+                    }
+                }
+                None => "Save your regular set for 1-click apply (excludes Power)".to_string(),
+            };
+            let pr_btn_h = 28.0 * s;
+            let pr_btn_y = y + (preset_h - pr_btn_h) * 0.5;
+            let apply_w = 96.0 * s;
+            let save_w = 96.0 * s;
+            let apply_x = pad_x + iw - 14.0 * s - apply_w;
+            let save_x = apply_x - 8.0 * s - save_w;
+            let pr_max_w = (save_x - (pad_x + 16.0 * s) - 10.0 * s).max(100.0 * s);
+            let pr_disp = fit_path_ellipsis(&ctx.fonts, &mut ctx.glyph_cache, 1, 11.2 * s, &pr_label, pr_max_w);
+            draw_text(&mut pm, &ctx.fonts, &mut ctx.glyph_cache, 1, 11.2 * s, pad_x + 16.0 * s, y + preset_h * 0.5 + 4.0 * s, &pr_disp, TEXT_MUTED, 0.0, None);
+
+            let (h_sv, p_sv) = get_hit_anim(ctx, HitId::SavePreset);
+            draw_button(&mut pm, &mut page_hits, &ctx.fonts, &mut ctx.glyph_cache, h_sv, p_sv, HitId::SavePreset, save_x, pr_btn_y, save_w, pr_btn_h, 8.0 * s, "Save preset", 11.2 * s, SECONDARY, SECONDARY_HOVER, SECONDARY_PRESS, TEXT_PRIMARY, Some(SECONDARY_BORDER), true);
+
+            let has_preset = saved_preset.is_some();
+            let (h_ap, p_ap) = get_hit_anim(ctx, HitId::ApplyPreset);
+            draw_button(
+                &mut pm,
+                &mut page_hits,
+                &ctx.fonts,
+                &mut ctx.glyph_cache,
+                h_ap,
+                p_ap,
+                HitId::ApplyPreset,
+                apply_x,
+                pr_btn_y,
+                apply_w,
+                pr_btn_h,
+                8.0 * s,
+                "Apply preset",
+                11.2 * s,
+                if has_preset { MINT } else { DISABLED_BG },
+                if has_preset { MINT_HOVER } else { DISABLED_BG },
+                if has_preset { MINT_PRESS } else { DISABLED_BG },
+                if has_preset { MINT_INK } else { DISABLED_FG },
+                None,
+                has_preset,
+            );
+            y += preset_h + 10.0 * s;
 
             let folder = ctx.state.cfg.lock().unwrap().approved_folder.clone();
             let def_folder = default_approved_folder();
@@ -3376,6 +3453,16 @@ fn handle_click(hwnd: HWND, ctx: &mut UiCtx, id: HitId) {
             ctx.state.set_sharing_paused(!paused, "dashboard button");
             update_tray_tooltip(hwnd, ctx);
         }
+        HitId::SavePreset => {
+            let n = ctx.state.save_permission_preset();
+            show_toast(hwnd, ctx, &format!("Preset saved ({} ON, excludes Power)", n));
+        }
+        HitId::ApplyPreset => {
+            if let Some(n) = ctx.state.apply_permission_preset() {
+                sync_toggle_targets_from_state(hwnd, ctx);
+                show_toast(hwnd, ctx, &format!("Preset applied ({} ON)", n));
+            }
+        }
         HitId::ModeStealth => {
             let mut cfg = ctx.state.cfg.lock().unwrap();
             if cfg.visible_mode {
@@ -3383,8 +3470,10 @@ fn handle_click(hwnd: HWND, ctx: &mut UiCtx, id: HitId) {
                 save_config(&cfg);
                 drop(cfg);
                 *ctx.state.current_action.lock().unwrap() = None;
+                crate::console_view::hide_now();
                 ctx.state.log("Mode -> Stealth (works in background).");
                 ctx.state.notify_pill();
+                show_toast(hwnd, ctx, "Switched to Stealth (live)");
             }
         }
         HitId::ModeVisible => {
@@ -3395,6 +3484,7 @@ fn handle_click(hwnd: HWND, ctx: &mut UiCtx, id: HitId) {
                 drop(cfg);
                 ctx.state.log("Mode -> Visible (shows every action).");
                 ctx.state.notify_pill();
+                show_toast(hwnd, ctx, "Switched to Visible (live)");
             }
         }
         HitId::Autostart => {
@@ -4341,8 +4431,17 @@ pub fn create_dashboard_window(state: Arc<AppState>) -> HWND {
     let (wl, wt, wr, wb) = work_area();
     let wa_w = wr - wl;
     let wa_h = wb - wt;
-    let init_w = (BASE_CLIENT_W as i32).min(wa_w - 40);
-    let init_h = (BASE_CLIENT_H as i32).min(wa_h - 40);
+    extern "system" {
+        fn GetDpiForSystem() -> u32;
+    }
+    let sys_dpi = unsafe { GetDpiForSystem() };
+    let init_scale = if sys_dpi > 0 {
+        (sys_dpi as f32 / 96.0).clamp(1.0, 2.5)
+    } else {
+        1.0
+    };
+    let init_w = ((BASE_CLIENT_W * init_scale).round() as i32).min((wa_w - 40).max(400));
+    let init_h = ((BASE_CLIENT_H * init_scale).round() as i32).min((wa_h - 40).max(320));
 
     let mut toggle_anims = HashMap::new();
     for key in [
