@@ -23,12 +23,13 @@ use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DispatchMessageW, GetClientRect, GetForegroundWindow,
-    GetMessageW, GetWindowRect, KillTimer, LoadCursorW, MoveWindow, PostMessageW,
-    RegisterClassW, SendMessageW, SetTimer, SetWindowPos, ShowWindow, SystemParametersInfoW,
-    TranslateMessage, HWND_TOPMOST, IDC_ARROW, MSG, SPI_GETWORKAREA, SWP_NOACTIVATE, SWP_NOMOVE,
-    SWP_NOSIZE, SW_HIDE, SW_SHOWNOACTIVATE, WM_ACTIVATE, WM_CLOSE, WM_DESTROY, WM_LBUTTONDOWN,
-    WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_SETFONT, WM_SETICON, WM_SIZE,
-    WM_TIMER, WNDCLASSW, WS_CHILD, WS_OVERLAPPEDWINDOW, WS_VISIBLE,
+    GetMessageW, GetWindowRect, IsIconic, IsWindowVisible, KillTimer, LoadCursorW, MoveWindow,
+    PostMessageW, RegisterClassW, SendMessageW, SetTimer, SetWindowPos, ShowWindow,
+    SystemParametersInfoW, TranslateMessage, HWND_TOPMOST, IDC_ARROW, MSG, SPI_GETWORKAREA,
+    SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SW_HIDE,
+    SW_SHOWNOACTIVATE, WM_ACTIVATE, WM_CLOSE, WM_DESTROY, WM_LBUTTONDOWN, WM_LBUTTONUP,
+    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_SETFONT, WM_SETICON, WM_SIZE, WM_TIMER, WNDCLASSW,
+    WS_CHILD, WS_EX_TOPMOST, WS_OVERLAPPEDWINDOW, WS_VISIBLE,
 };
 
 static ICON_ICO_BYTES: &[u8] = include_bytes!("../assets/icon.ico");
@@ -65,6 +66,7 @@ const WM_SETFOCUS: u32 = 0x0007;
 const WM_KEYUP: u32 = 0x0101;
 const WM_KEYDOWN: u32 = 0x0100;
 const GWLP_WNDPROC: i32 = -4;
+const GWL_EXSTYLE: i32 = -20;
 const EM_EXSETSEL: u32 = 0x0437;
 const EM_SETBKGNDCOLOR: u32 = 0x0443;
 const EM_SETCHARFORMAT: u32 = 0x0444;
@@ -131,6 +133,9 @@ extern "system" {
     fn SetBkColor(hdc: HDC, color: u32) -> u32;
     fn HideCaret(hwnd: HWND) -> i32;
     fn SetWindowLongPtrW(hwnd: HWND, index: i32, new_long: isize) -> isize;
+    fn GetWindowLongPtrW(hwnd: HWND, index: i32) -> isize;
+    fn GetLastError() -> u32;
+    fn UpdateWindow(hwnd: HWND) -> i32;
     fn CallWindowProcW(prev: isize, hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT;
     fn OpenClipboard(hwnd: HWND) -> i32;
     fn EmptyClipboard() -> i32;
@@ -567,17 +572,81 @@ unsafe fn append_colored_run(st: &mut WindowState, text: &str, kind: RunKind) {
     SendMessageW(st.edit, EM_SCROLLCARET, 0, 0);
 }
 
+fn log_viewer_error(msg: &str) {
+    if let Some(app) = APP_STATE.get() {
+        app.log(msg.to_string());
+    }
+}
+
+/// Ensures the command viewer is visible, un-minimized, strictly `WS_EX_TOPMOST` above the
+/// user's active window without stealing keyboard focus, and keeps border/pill above the viewer.
 unsafe fn show_no_activate(hwnd: HWND) {
-    ShowWindow(hwnd, SW_SHOWNOACTIVATE);
-    SetWindowPos(
-        hwnd,
-        HWND_TOPMOST,
-        0,
-        0,
-        0,
-        0,
-        SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE,
-    );
+    if IsIconic(hwnd) != 0 {
+        ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+    }
+    let flags = SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW;
+    if SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, flags) == 0 {
+        let err = GetLastError();
+        log_viewer_error(&format!(
+            "Command viewer failed to stay on top (Win32 error {})",
+            err
+        ));
+    }
+    // Verify WS_EX_TOPMOST actually took effect; retry once via GWL_EXSTYLE if cleared.
+    let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+    if (ex & WS_EX_TOPMOST as isize) == 0 {
+        SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex | WS_EX_TOPMOST as isize);
+        let ok = SetWindowPos(
+            hwnd,
+            HWND_TOPMOST,
+            0,
+            0,
+            0,
+            0,
+            flags | SWP_FRAMECHANGED,
+        );
+        let ex_after = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+        if ok == 0 || (ex_after & WS_EX_TOPMOST as isize) == 0 {
+            log_viewer_error(&format!(
+                "Command viewer could not enable topmost (exStyle=0x{:X})",
+                ex_after
+            ));
+        }
+    }
+    if IsWindowVisible(hwnd) == 0 {
+        ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+    }
+    // Keep border and pill strictly above the command viewer: pill > border > viewer > user app.
+    if let Some(app) = APP_STATE.get() {
+        let bh = *app.border_hwnd.lock().unwrap();
+        if bh != 0 && IsWindowVisible(bh as HWND) != 0 {
+            SetWindowPos(
+                bh as HWND,
+                HWND_TOPMOST,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE,
+            );
+        }
+        let ph = *app.pill_hwnd.lock().unwrap();
+        if ph != 0 && IsWindowVisible(ph as HWND) != 0 {
+            SetWindowPos(
+                ph as HWND,
+                HWND_TOPMOST,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE,
+            );
+        }
+    }
+}
+
+fn should_arm_hide_timer(saw_end: bool, active_cmds: usize, focused: bool) -> bool {
+    saw_end && active_cmds == 0 && !focused
 }
 
 unsafe fn flush_events(hwnd: HWND) {
@@ -590,6 +659,7 @@ unsafe fn flush_events(hwnd: HWND) {
         return;
     }
     let mut need_show = false;
+    let mut saw_end = false;
     {
         let Ok(mut guard) = win_state().lock() else {
             return;
@@ -628,16 +698,27 @@ unsafe fn flush_events(hwnd: HWND) {
                 ConsoleEvent::End { footer, kind } => {
                     st.active_cmds = st.active_cmds.saturating_sub(1);
                     append_colored_run(st, &footer, kind);
-                    let focused = st.user_focused || is_window_or_child_focused(hwnd, st.edit);
-                    if st.active_cmds == 0 && !focused {
-                        set_hide_timer(hwnd, st, true);
-                    }
+                    saw_end = true;
                 }
             }
         }
     }
-    if need_show {
+    // Always enforce topmost & paint BEFORE arming the 2s hide countdown so even the
+    // first lazy-created command is guaranteed to be seen for the full 2 seconds.
+    if need_show || (saw_end && IsWindowVisible(hwnd) == 0) {
         show_no_activate(hwnd);
+        InvalidateRect(hwnd, std::ptr::null(), 0);
+        UpdateWindow(hwnd);
+    }
+    if saw_end {
+        if let Ok(mut guard) = win_state().lock() {
+            if let Some(st) = guard.as_mut() {
+                let focused = st.user_focused || is_window_or_child_focused(hwnd, st.edit);
+                if should_arm_hide_timer(saw_end, st.active_cmds, focused) {
+                    set_hide_timer(hwnd, st, true);
+                }
+            }
+        }
     }
     InvalidateRect(hwnd, std::ptr::null(), 0);
 }
@@ -1348,7 +1429,7 @@ fn run_window_thread() {
         let (init_x, init_y, init_w, init_h) = initial_console_rect(saved_rect);
 
         let hwnd = CreateWindowExW(
-            0,
+            WS_EX_TOPMOST,
             cls.as_ptr(),
             wide("AgentToPC - Running command").as_ptr(),
             WS_OVERLAPPEDWINDOW,
@@ -1520,5 +1601,13 @@ mod tests {
         assert!(s.len() <= 14);
         assert!(!s.contains("line1"));
         assert!(s.ends_with("line4\n"));
+    }
+
+    #[test]
+    fn hide_timer_arms_only_after_idle_and_unfocused() {
+        assert!(!should_arm_hide_timer(false, 0, false));
+        assert!(!should_arm_hide_timer(true, 1, false));
+        assert!(!should_arm_hide_timer(true, 0, true));
+        assert!(should_arm_hide_timer(true, 0, false));
     }
 }
