@@ -1,5 +1,9 @@
 # Changelog
 
+## 2.0.2
+## Bug fixes
+- Removed a 2-second connection delay when agents connect via localhost; commands now return in about 56ms in both Stealth and Visible modes
+
 ## 2.0.1
 ## Bug fixes
 - Visible mode command window now always appears above your active window instead of opening behind it, without stealing focus
