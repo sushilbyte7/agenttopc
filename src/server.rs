@@ -4,7 +4,7 @@ use crate::tools::{call_tool, tools_list, ToolError};
 use crate::win32;
 use serde_json::{json, Value};
 use std::io::{self, Read, Write};
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -304,6 +304,35 @@ fn stream_mjpeg(state: Arc<AppState>, req: Request, ip: String) {
     let _ = req.respond(resp);
 }
 
+const MAX_NORMAL_WORKERS: usize = 12;
+const MAX_STREAM_WORKERS: usize = 4;
+
+static ACTIVE_NORMAL_WORKERS: AtomicUsize = AtomicUsize::new(0);
+static ACTIVE_STREAM_WORKERS: AtomicUsize = AtomicUsize::new(0);
+
+struct SlotGuard(&'static AtomicUsize);
+
+impl SlotGuard {
+    fn try_acquire(counter: &'static AtomicUsize, max: usize) -> Option<Self> {
+        let mut cur = counter.load(Ordering::Relaxed);
+        loop {
+            if cur >= max {
+                return None;
+            }
+            match counter.compare_exchange_weak(cur, cur + 1, Ordering::AcqRel, Ordering::Relaxed) {
+                Ok(_) => return Some(Self(counter)),
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+}
+
+impl Drop for SlotGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
 pub fn start_server(state: Arc<AppState>) -> Result<String, String> {
     if state.server_running.load(Ordering::SeqCst) {
         return Ok("already running".to_string());
@@ -314,6 +343,9 @@ pub fn start_server(state: Arc<AppState>) -> Result<String, String> {
     *state.server_handle.lock().unwrap() = Some(server.clone());
     state.server_running.store(true, Ordering::SeqCst);
     state.log(format!("Connected — ready on port {}", port));
+    state.wake_capture();
+    state.notify_border();
+    state.notify_pill();
     state.notify_ui(crate::state::WM_APP_REFRESH);
 
     let st = state.clone();
@@ -322,10 +354,31 @@ pub fn start_server(state: Arc<AppState>) -> Result<String, String> {
             if !st.server_running.load(Ordering::SeqCst) {
                 break;
             }
+            let is_stream = req.method() == &Method::Get
+                && req.url().split('?').next().unwrap_or("/") == "/stream";
+            let guard = if is_stream {
+                SlotGuard::try_acquire(&ACTIVE_STREAM_WORKERS, MAX_STREAM_WORKERS)
+            } else {
+                SlotGuard::try_acquire(&ACTIVE_NORMAL_WORKERS, MAX_NORMAL_WORKERS)
+            };
+            let Some(slot) = guard else {
+                respond_json(
+                    req,
+                    503,
+                    json!({ "error": "server busy; try again shortly" }),
+                );
+                continue;
+            };
             let s = st.clone();
-            thread::spawn(move || handle_request(s, req));
+            thread::spawn(move || {
+                let _slot = slot;
+                handle_request(s, req);
+            });
         }
         st.server_running.store(false, Ordering::SeqCst);
+        st.clear_frame();
+        st.notify_border();
+        st.notify_pill();
         st.notify_ui(crate::state::WM_APP_REFRESH);
     });
     Ok(format!("running on port {}", port))
@@ -343,6 +396,8 @@ pub fn stop_server(state: &AppState) {
         }
         state.clear_frame();
         state.log("Disconnected");
+        state.notify_border();
+        state.notify_pill();
         state.notify_ui(crate::state::WM_APP_REFRESH);
     }
 }
@@ -371,9 +426,10 @@ pub fn start_capture_thread(state: Arc<AppState>) {
         let mut last_gdi_hash: Option<(u64, u32, u8)> = None;
         let mut force_next = false;
         while !state.quitting.load(Ordering::SeqCst) {
+            let running = state.server_running.load(Ordering::SeqCst);
             let sharing = state.perm("screen_sharing");
             let paused = state.sharing_paused.load(Ordering::SeqCst);
-            if !sharing || paused {
+            if !running || !sharing || paused {
                 if was_active {
                     state.clear_frame();
                     crate::dxgi::reset();
@@ -548,4 +604,23 @@ pub fn start_capture_thread(state: Arc<AppState>) {
             }
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn slot_guard_enforces_limit_and_releases_on_drop() {
+        static TEST_CNT: AtomicUsize = AtomicUsize::new(0);
+        let g1 = SlotGuard::try_acquire(&TEST_CNT, 2).expect("slot 1");
+        let g2 = SlotGuard::try_acquire(&TEST_CNT, 2).expect("slot 2");
+        assert!(SlotGuard::try_acquire(&TEST_CNT, 2).is_none());
+        drop(g1);
+        let g3 = SlotGuard::try_acquire(&TEST_CNT, 2).expect("slot 3 after drop");
+        assert_eq!(TEST_CNT.load(Ordering::Relaxed), 2);
+        drop(g2);
+        drop(g3);
+        assert_eq!(TEST_CNT.load(Ordering::Relaxed), 0);
+    }
 }

@@ -58,15 +58,15 @@ fn spawn_killswitch_hotkey(state: Arc<AppState>) {
                 state.log("Kill switch (Ctrl+Alt+K) — closing app");
                 let hwnd = *state.ui_hwnd.lock().unwrap();
                 if hwnd != 0 {
-                    windows_sys::Win32::UI::WindowsAndMessaging::DestroyWindow(hwnd as _);
+                    windows_sys::Win32::UI::WindowsAndMessaging::PostMessageW(hwnd as _, 0x0010 /* WM_CLOSE */, 0, 0);
                 }
                 let bh = *state.border_hwnd.lock().unwrap();
                 if bh != 0 {
-                    windows_sys::Win32::UI::WindowsAndMessaging::DestroyWindow(bh as _);
+                    windows_sys::Win32::UI::WindowsAndMessaging::PostMessageW(bh as _, 0x0010, 0, 0);
                 }
                 let ph = *state.pill_hwnd.lock().unwrap();
                 if ph != 0 {
-                    windows_sys::Win32::UI::WindowsAndMessaging::DestroyWindow(ph as _);
+                    windows_sys::Win32::UI::WindowsAndMessaging::PostMessageW(ph as _, 0x0010, 0, 0);
                 }
                 std::process::exit(0);
             }
@@ -82,28 +82,44 @@ fn main() {
         let _ = SetCurrentProcessExplicitAppUserModelID(wide(APP_ID).as_ptr());
     }
 
-    // Single-instance guard: focus existing window and exit cleanly if already running.
-    let _single_instance = unsafe {
-        let h = CreateMutexW(
-            std::ptr::null(),
-            0,
-            wide("Local\\AgentToPCDesktopAgentSingleInstance").as_ptr(),
-        );
-        if !h.is_null() && GetLastError() == ERROR_ALREADY_EXISTS {
-            let existing = FindWindowW(wide("AgentToPCRustDashboard").as_ptr(), std::ptr::null());
-            if !existing.is_null() {
-                ShowWindow(existing, SW_SHOW);
-                ShowWindow(existing, SW_RESTORE);
-                SetForegroundWindow(existing);
-            }
-            return;
-        }
-        h
-    };
-
     let started_hidden = std::env::args().any(|a| {
         matches!(a.as_str(), "--autostart" | "--tray" | "--minimized")
     });
+    let updated_relaunch = std::env::args().any(|a| a == "--updated");
+
+    // Single-instance guard:
+    // - After self-update (`--updated`), wait up to ~3.5s for the old process to exit and release
+    //   the mutex so the new EXE never aborts during the handoff.
+    // - On a normal double-launch, focus the existing dashboard and exit cleanly.
+    let _single_instance = unsafe {
+        let max_attempts = if updated_relaunch { 35 } else { 1 };
+        let mut handle = std::ptr::null_mut();
+        for attempt in 0..max_attempts {
+            let h = CreateMutexW(
+                std::ptr::null(),
+                0,
+                wide("Local\\AgentToPCDesktopAgentSingleInstance").as_ptr(),
+            );
+            if !h.is_null() && GetLastError() == ERROR_ALREADY_EXISTS {
+                windows_sys::Win32::Foundation::CloseHandle(h);
+                if updated_relaunch && attempt + 1 < max_attempts {
+                    std::thread::sleep(std::time::Duration::from_millis(100));
+                    continue;
+                }
+                let existing =
+                    FindWindowW(wide("AgentToPCRustDashboard").as_ptr(), std::ptr::null());
+                if !existing.is_null() {
+                    ShowWindow(existing, SW_SHOW);
+                    ShowWindow(existing, SW_RESTORE);
+                    SetForegroundWindow(existing);
+                }
+                return;
+            }
+            handle = h;
+            break;
+        }
+        handle
+    };
     updater::cleanup_old_exe();
     let state = AppState::new();
     console_view::set_app_state(state.clone());

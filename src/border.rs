@@ -376,7 +376,8 @@ fn sync_border(hwnd: HWND) {
     if let Some(m) = BORDER_STATE.get() {
         if let Ok(mut guard) = m.lock() {
             if let Some(ctx) = guard.as_mut() {
-                let active = ctx.state.perm("screen_sharing") || ctx.state.perm("screen_control");
+                let active = ctx.state.server_running.load(Ordering::SeqCst)
+                    && (ctx.state.perm("screen_sharing") || ctx.state.perm("screen_control"));
                 let paused = ctx.state.sharing_paused.load(Ordering::SeqCst);
                 let target_mix = if paused { 1.0 } else { 0.0 };
 

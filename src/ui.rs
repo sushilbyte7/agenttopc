@@ -107,7 +107,7 @@ const BASE_CLIENT_W: f32 = 880.0;
 const BASE_CLIENT_H: f32 = 620.0;
 const SIDEBAR_W: f32 = 216.0;
 const CAPTION_H: f32 = 34.0;
-const MIN_WIN_W: f32 = 760.0;
+const MIN_WIN_W: f32 = 800.0;
 const MIN_WIN_H: f32 = 534.0;
 const LOG_DRAWER_EXTRA_H: f32 = 112.0;
 
@@ -1297,6 +1297,28 @@ fn fit_path_ellipsis(
     "...".to_string()
 }
 
+fn fit_right_ellipsis(
+    fonts: &Fonts,
+    cache: &mut HashMap<(u8, u32, char), (fontdue::Metrics, Vec<u8>)>,
+    which: u8,
+    px: f32,
+    text: &str,
+    max_w: f32,
+) -> String {
+    if measure_text(fonts, cache, which, px, text, 0.0) <= max_w {
+        return text.to_string();
+    }
+    let mut shown = text.to_string();
+    while !shown.is_empty() {
+        shown.pop();
+        let cand = format!("{}\u{2026}", shown.trim_end());
+        if measure_text(fonts, cache, which, px, &cand, 0.0) <= max_w {
+            return cand;
+        }
+    }
+    "\u{2026}".to_string()
+}
+
 #[allow(clippy::too_many_arguments)]
 fn draw_text(
     pm: &mut Pixmap,
@@ -2334,7 +2356,15 @@ fn render_page_content(ctx: &mut UiCtx, cw: u32, ch: u32, s: f32, main_x_abs: f3
             render_card(&mut pm, vx, y, opt_w, mode_h, 12.0 * s, vi_bg, vi_bdr);
             let vi_lbl_col = if vis_on { MINT } else { TEXT_PRIMARY };
             draw_text(&mut pm, &ctx.fonts, &mut ctx.glyph_cache, 2, FS_HEAD * s, vx + 14.0 * s, y + 23.0 * s, "Visible", vi_lbl_col, 0.0, None);
-            draw_text(&mut pm, &ctx.fonts, &mut ctx.glyph_cache, 1, FS_CAPTION * s, vx + 14.0 * s, y + 42.0 * s, "Fast, shows live notch + command window", TEXT_MUTED, 0.0, None);
+            let vis_sub = fit_right_ellipsis(
+                &ctx.fonts,
+                &mut ctx.glyph_cache,
+                1,
+                FS_CAPTION * s,
+                "Fast, shows live notch + command window",
+                opt_w - 28.0 * s,
+            );
+            draw_text(&mut pm, &ctx.fonts, &mut ctx.glyph_cache, 1, FS_CAPTION * s, vx + 14.0 * s, y + 42.0 * s, &vis_sub, TEXT_MUTED, 0.0, None);
             let vi_rd_x = vx + opt_w - 14.0 * s - rd_d;
             stroke_rrect(&mut pm, vi_rd_x, rd_y, rd_d, rd_d, rd_d * 0.5, 1.4 * s, if vis_on { MINT } else { (110, 120, 125, 210) });
             if vis_on {
@@ -2615,8 +2645,8 @@ fn render_page_content(ctx: &mut UiCtx, cw: u32, ch: u32, s: f32, main_x_abs: f3
                 save_x
             };
             let pr_max_w = (left_btn_edge - (pad_x + 16.0 * s) - 10.0 * s).max(80.0 * s);
-            let pr_disp = fit_path_ellipsis(&ctx.fonts, &mut ctx.glyph_cache, 1, FS_CAPTION * s, &pr_label, pr_max_w);
-            draw_text(&mut pm, &ctx.fonts, &mut ctx.glyph_cache, 1, FS_CAPTION * s, pad_x + FS_MODAL * s, y + preset_h * 0.5 + 4.0 * s, &pr_disp, TEXT_MUTED, 0.0, None);
+            let pr_disp = fit_right_ellipsis(&ctx.fonts, &mut ctx.glyph_cache, 1, FS_CAPTION * s, &pr_label, pr_max_w);
+            draw_text(&mut pm, &ctx.fonts, &mut ctx.glyph_cache, 1, FS_CAPTION * s, pad_x + 16.0 * s, y + preset_h * 0.5 + 4.0 * s, &pr_disp, TEXT_MUTED, 0.0, None);
 
             let (h_sv, p_sv) = get_hit_anim(ctx, HitId::SavePreset);
             draw_button(&mut pm, &mut page_hits, &ctx.fonts, &mut ctx.glyph_cache, h_sv, p_sv, HitId::SavePreset, save_x, pr_btn_y, save_w, pr_btn_h, 8.0 * s, "Save preset", FS_CAPTION * s, SECONDARY, SECONDARY_HOVER, SECONDARY_PRESS, TEXT_PRIMARY, Some(SECONDARY_BORDER), true);

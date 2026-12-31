@@ -32,6 +32,30 @@ jobs:
           Copy-Item target\release\AgentToPC.exe dist\
           Copy-Item installer\AgentToPC-Setup.exe dist\
           Get-ChildItem dist | Select-Object Name, Length
+      - name: Extract release notes from CHANGES.md
+        shell: pwsh
+        run: |
+          $ver = (Select-String -Path Cargo.toml -Pattern '^version\s*=\s*"([^"]+)"').Matches[0].Groups[1].Value
+          $lines = Get-Content CHANGES.md
+          $inSec = $false
+          $out = @()
+          foreach ($ln in $lines) {
+            if ($ln -match "^##\s+v?$([regex]::Escape($ver))\s*$") {
+              $inSec = $true
+              continue
+            }
+            if ($inSec -and $ln -match '^##\s+v?\d+\.\d+') {
+              break
+            }
+            if ($inSec) {
+              $out += $ln
+            }
+          }
+          if ($out.Count -eq 0 -or ($out -join "`n").Trim().Length -eq 0) {
+            $out = @("See CHANGES.md for full release notes for v$ver.")
+          }
+          $out | Set-Content -Encoding UTF8 release_notes.md
+          Write-Host "Extracted release_notes.md for v$ver ($($out.Count) lines)"
       - uses: actions/upload-artifact@v6
         with:
           name: agenttopc
@@ -42,12 +66,4 @@ jobs:
         with:
           name: AgentToPC ${{ github.ref_name }}
           files: dist/*
-          body: |
-            Rust version: about 2 MB, fast start, compact design (General / Permissions / About).
-            - AgentToPC-Setup.exe (recommended, no admin) and AgentToPC.exe (portable)
-            - Masked pairing code, folder picker, self-update from About page
-            - Pause stops all agent actions, settings stay unchanged
-            - Emergency disconnect turns every permission off
-            - Security fixes: app launch allowlist, no saved activity log, single instance
-            - Not code-signed yet: Windows may warn, click More info, then Run anyway
-            Made with love by Sushil
+          body_path: release_notes.md

@@ -652,18 +652,24 @@ pub fn download_and_install_async(state: Arc<AppState>) {
             "Updated to {} {}. Relaunching...",
             APP_NAME, info.version
         ));
-        state.quitting.store(true, Ordering::SeqCst);
         stop_server(&state);
 
-        // Relaunch new EXE cleanly
-        if let Err(e) = Command::new(&exe).spawn() {
-            // Roll back so user is never left without a working app
+        // Pass --updated so the new EXE waits for this process to exit and release the
+        // single-instance mutex. Keep `quitting = false` until spawn succeeds so a rollback
+        // leaves capture and IP-refresh threads alive.
+        if let Err(e) = Command::new(&exe).arg("--updated").spawn() {
+            // Roll back so user is never left without a working app.
             let _ = fs::remove_file(&exe);
             let _ = fs::rename(&old_path, &exe);
-            fail(format!("Relaunch failed (rolled back): {}", e));
+            state.quitting.store(false, Ordering::SeqCst);
+            fail(format!(
+                "Relaunch failed (rolled back): {}. Press Connect or restart the app.",
+                e
+            ));
             return;
         }
 
+        state.quitting.store(true, Ordering::SeqCst);
         std::process::exit(0);
     });
 }
