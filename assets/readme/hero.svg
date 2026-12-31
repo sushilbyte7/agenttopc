@@ -1,0 +1,24 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 420" width="1200" height="420" role="img" aria-label="AgentToPC — let an AI agent see and control your own Windows PC, only with your permission">
+  <title>AgentToPC</title>
+  <rect width="1200" height="420" rx="28" fill="#050607"/>
+  <rect x="14" y="14" width="1172" height="392" rx="22" fill="none" stroke="#2a2f33" stroke-width="2"/>
+  <rect x="14" y="14" width="1172" height="392" rx="22" fill="none" stroke="#e4dbd2" stroke-opacity="0.18" stroke-width="10"/>
+  <!-- notch pill -->
+  <path d="M430 14 h340 q26 0 34 22 q6 16 24 16 h0 q-18 0-24 16 q-8 22-34 22 h-340 q-26 0-34-22 q-6-16-24-16 q18 0 24-16 q8-22 34-22 z" fill="#0b0b0c" transform="translate(0,-14)"/>
+  <circle cx="492" cy="38" r="6" fill="#e4dbd2"/>
+  <text x="512" y="46" font-family="Segoe UI, system-ui, sans-serif" font-size="24" font-weight="600" fill="#ffffff">Agent</text>
+  <text x="596" y="46" font-family="Segoe UI, system-ui, sans-serif" font-size="24" fill="#ababab">Working</text>
+  <circle cx="716" cy="38" r="17" fill="#1c2124"/>
+  <rect x="710" y="30" width="4" height="16" rx="2" fill="#ffffff"/>
+  <rect x="718" y="30" width="4" height="16" rx="2" fill="#ffffff"/>
+  <circle cx="756" cy="38" r="17" fill="#e5484d"/>
+  <rect x="749" y="31" width="14" height="14" rx="3" fill="#ffffff"/>
+  <!-- interlocking frames logo -->
+  <g fill="none" stroke="#ffffff" stroke-width="13">
+    <rect x="150" y="150" width="104" height="104" rx="26"/>
+    <rect x="206" y="206" width="104" height="104" rx="26" stroke="#7ee2b8"/>
+  </g>
+  <text x="380" y="232" font-family="Segoe UI, system-ui, sans-serif" font-size="84" font-weight="700" fill="#ffffff">AgentToPC</text>
+  <text x="384" y="286" font-family="Segoe UI, system-ui, sans-serif" font-size="30" fill="#c9d1d4">Give your local PC access to AI —</text>
+  <text x="384" y="326" font-family="Segoe UI, system-ui, sans-serif" font-size="30" fill="#7ee2b8">let AI control your PC, only with your permission.</text>
+</svg>
