@@ -60,13 +60,23 @@ fn respond_json(req: Request, code: u16, body: Value) {
     let _ = req.respond(resp);
 }
 
+fn normalize_ip(addr: std::net::IpAddr) -> String {
+    match addr {
+        std::net::IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
+            Some(v4) => v4.to_string(),
+            None => v6.to_string(),
+        },
+        std::net::IpAddr::V4(v4) => v4.to_string(),
+    }
+}
+
 fn handle_request(state: Arc<AppState>, mut req: Request) {
     if !state.server_running.load(Ordering::SeqCst) {
         return respond_json(req, 503, json!({ "error": "bridge stopped" }));
     }
     let ip = req
         .remote_addr()
-        .map(|a| a.ip().to_string())
+        .map(|a| normalize_ip(a.ip()))
         .unwrap_or_else(|| "unknown".to_string());
     let path = req.url().split('?').next().unwrap_or("/").to_string();
     let method = req.method().clone();
@@ -333,13 +343,101 @@ impl Drop for SlotGuard {
     }
 }
 
+#[repr(C)]
+struct SockAddrIn6 {
+    sin6_family: u16,
+    sin6_port: u16,
+    sin6_flowinfo: u32,
+    sin6_addr: [u8; 16],
+    sin6_scope_id: u32,
+}
+
+/// Binds a dual-stack IPv6 listener (`[::]:port` with `IPV6_V6ONLY = 0`) so IPv4
+/// (`127.0.0.1`, LAN, Tailscale IPv4) and IPv6 (`::1`, Tailscale IPv6) both connect
+/// immediately without the Windows ~2s loopback refusal delay.
+/// Returns `None` if IPv6 is unavailable so callers fall back to `0.0.0.0:port`.
+fn bind_dual_stack(port: u16) -> Option<std::net::TcpListener> {
+    use std::os::windows::io::FromRawSocket;
+    const AF_INET6: i32 = 23;
+    const SOCK_STREAM: i32 = 1;
+    const IPPROTO_TCP: i32 = 6;
+    const IPPROTO_IPV6: i32 = 41;
+    const IPV6_V6ONLY: i32 = 27;
+    const INVALID_SOCKET: usize = !0;
+    const SOMAXCONN: i32 = 128;
+
+    #[repr(C)]
+    struct WsaData {
+        _bytes: [u64; 52], // 416 bytes, covers x86 (400B) and x64 (408B) WSADATA
+    }
+
+    #[link(name = "ws2_32")]
+    extern "system" {
+        fn WSAStartup(version_req: u16, data: *mut WsaData) -> i32;
+        fn socket(af: i32, kind: i32, protocol: i32) -> usize;
+        fn setsockopt(
+            s: usize,
+            level: i32,
+            optname: i32,
+            optval: *const i32,
+            optlen: i32,
+        ) -> i32;
+        fn bind(s: usize, name: *const SockAddrIn6, namelen: i32) -> i32;
+        fn listen(s: usize, backlog: i32) -> i32;
+        fn closesocket(s: usize) -> i32;
+    }
+
+    unsafe {
+        let mut wsa = WsaData { _bytes: [0u64; 52] };
+        if WSAStartup(0x0202, &mut wsa) != 0 {
+            return None;
+        }
+        let s = socket(AF_INET6, SOCK_STREAM, IPPROTO_TCP);
+        if s == INVALID_SOCKET {
+            return None;
+        }
+        let v6only: i32 = 0;
+        if setsockopt(s, IPPROTO_IPV6, IPV6_V6ONLY, &v6only, 4) != 0 {
+            closesocket(s);
+            return None;
+        }
+        let addr = SockAddrIn6 {
+            sin6_family: AF_INET6 as u16,
+            sin6_port: port.to_be(),
+            sin6_flowinfo: 0,
+            sin6_addr: [0u8; 16], // ::
+            sin6_scope_id: 0,
+        };
+        if bind(s, &addr, std::mem::size_of::<SockAddrIn6>() as i32) != 0 {
+            closesocket(s);
+            return None;
+        }
+        if listen(s, SOMAXCONN) != 0 {
+            closesocket(s);
+            return None;
+        }
+        Some(std::net::TcpListener::from_raw_socket(s as _))
+    }
+}
+
 pub fn start_server(state: Arc<AppState>) -> Result<String, String> {
     if state.server_running.load(Ordering::SeqCst) {
         return Ok("already running".to_string());
     }
     let port = state.cfg.lock().unwrap().port;
-    let addr = format!("0.0.0.0:{}", port);
-    let server = Arc::new(Server::http(&addr).map_err(|e| e.to_string())?);
+    let server = if let Some(listener) = bind_dual_stack(port) {
+        match Server::from_listener(listener, None) {
+            Ok(srv) => srv,
+            Err(_) => {
+                let addr = format!("0.0.0.0:{}", port);
+                Server::http(&addr).map_err(|e| e.to_string())?
+            }
+        }
+    } else {
+        let addr = format!("0.0.0.0:{}", port);
+        Server::http(&addr).map_err(|e| e.to_string())?
+    };
+    let server = Arc::new(server);
     *state.server_handle.lock().unwrap() = Some(server.clone());
     state.server_running.store(true, Ordering::SeqCst);
     state.log(format!("Connected — ready on port {}", port));
@@ -622,5 +720,41 @@ mod tests {
         drop(g2);
         drop(g3);
         assert_eq!(TEST_CNT.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn normalize_ip_unmaps_ipv4_mapped_v6() {
+        let mapped: std::net::IpAddr = "::ffff:127.0.0.1".parse().unwrap();
+        assert_eq!(normalize_ip(mapped), "127.0.0.1");
+        let v6: std::net::IpAddr = "::1".parse().unwrap();
+        assert_eq!(normalize_ip(v6), "::1");
+        let v4: std::net::IpAddr = "100.64.1.2".parse().unwrap();
+        assert_eq!(normalize_ip(v4), "100.64.1.2");
+    }
+
+    #[test]
+    fn dual_stack_accepts_ipv4_and_ipv6_loopback() {
+        let Some(listener) = bind_dual_stack(0) else {
+            // Host has IPv6 disabled — fallback path handles this in start_server.
+            return;
+        };
+        let port = listener.local_addr().unwrap().port();
+        for addr in [
+            format!("127.0.0.1:{}", port),
+            format!("[::1]:{}", port),
+        ] {
+            let t0 = Instant::now();
+            let sock_addr: std::net::SocketAddr = addr.parse().unwrap();
+            let stream = std::net::TcpStream::connect_timeout(&sock_addr, Duration::from_secs(1))
+                .expect("dual-stack listener must accept both IPv4 and IPv6");
+            let dt = t0.elapsed();
+            drop(stream);
+            assert!(
+                dt < Duration::from_millis(200),
+                "connect to {} took {:?}",
+                addr,
+                dt
+            );
+        }
     }
 }
