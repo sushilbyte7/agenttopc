@@ -52,6 +52,8 @@ const TRAY_ID: u32 = 1;
 const IDM_OPEN: usize = 1001;
 const IDM_PAUSE: usize = 1002;
 const IDM_QUIT: usize = 1003;
+const IDM_MODE: usize = 1004;
+const IDM_STATUS: usize = 1005;
 const ANIM_TIMER_ID: usize = 7;
 const ANIM_TICK_MS: u32 = 16;
 const LOG_FLUSH_TIMER_ID: usize = 8;
@@ -107,7 +109,14 @@ const SIDEBAR_W: f32 = 216.0;
 const CAPTION_H: f32 = 34.0;
 const MIN_WIN_W: f32 = 760.0;
 const MIN_WIN_H: f32 = 534.0;
-const LOG_DRAWER_EXTRA_H: f32 = 152.0;
+const LOG_DRAWER_EXTRA_H: f32 = 112.0;
+
+// Global 5-step type scale (logical px)
+const FS_TITLE: f32 = 22.0;
+const FS_MODAL: f32 = 16.0;
+const FS_HEAD: f32 = 13.0;
+const FS_BODY: f32 = 12.0;
+const FS_CAPTION: f32 = 11.0;
 
 // Spring parameters (mass-1 damped harmonic oscillator)
 const FEEDBACK_OMEGA: f32 = 32.0;
@@ -118,7 +127,8 @@ const PANEL_OPEN_OMEGA: f32 = 15.0;
 const PANEL_OPEN_ZETA: f32 = 0.78;
 const PANEL_CLOSE_OMEGA: f32 = 19.0;
 const PANEL_CLOSE_ZETA: f32 = 1.0;
-const PRESS_SHRINK: f32 = 0.05;
+const PRESS_SHRINK: f32 = 0.028; // softer press for normal/large buttons
+const PRESS_SHRINK_ICON: f32 = 0.05; // crisp press for small square icon buttons
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Page {
@@ -484,6 +494,8 @@ enum HitId {
     ModeVisible,
     Autostart,
     ToggleLog,
+    LogCopy,
+    LogClear,
     LogScrollbar,
     PageScrollbar,
     Perm(&'static str),
@@ -533,6 +545,7 @@ struct UiCtx {
     hovered: Option<HitId>,
     hover_since: Option<Instant>,
     pressed: Option<HitId>,
+    focus_id: Option<HitId>,
     scale: f32,
     win_w: i32,
     win_h: i32,
@@ -723,7 +736,7 @@ fn update_hover_press_springs(
     }
 }
 
-fn load_icon_from_ico_bytes(ico: &[u8], target_px: i32) -> HICON {
+pub(crate) fn load_icon_from_ico_bytes(ico: &[u8], target_px: i32) -> HICON {
     if ico.len() < 6 {
         return std::ptr::null_mut();
     }
@@ -1576,11 +1589,11 @@ fn ensure_surface(ctx: &mut UiCtx, w: i32, h: i32) {
 }
 
 fn split_log_entry(line: &str) -> (&str, &str) {
-    // Splits "10:42:15 Message" -> ("10:42", "Message") to match design two-column log
-    if line.len() >= 8 {
+    // Preserve full HH:MM:SS timestamp for aligned tabular column
+    if line.len() >= 9 {
         let b = line.as_bytes();
         if b[2] == b':' && b[5] == b':' && b[8] == b' ' {
-            return (&line[..5], line[9..].trim());
+            return (&line[..8], line[9..].trim());
         }
     }
     if line.len() >= 6 {
@@ -1592,8 +1605,76 @@ fn split_log_entry(line: &str) -> (&str, &str) {
     ("", line)
 }
 
+fn log_row_dot_color(msg: &str) -> (u8, u8, u8, u8) {
+    let low = msg.to_ascii_lowercase();
+    if low.contains("paused") || low.contains("skipped") || low.contains("scheduled") {
+        (245, 196, 81, 255) // warm amber
+    } else if low.contains("blocked")
+        || low.contains("failed")
+        || low.contains("error")
+        || low.contains("denied")
+        || low.contains("rejected")
+        || low.contains("wrong pairing")
+        || low.contains("warning")
+        || low.contains("could not")
+        || low.contains("timed out")
+    {
+        DANGER_TEXT
+    } else if low.contains(" ok")
+        || low.ends_with("ok")
+        || low.contains("connected")
+        || low.contains("ready")
+        || low.contains("started")
+        || low.contains("resumed")
+        || low.contains("turned on")
+        || low.contains("saved")
+        || low.contains("applied")
+        || low.contains("available")
+        || low.contains("copied")
+        || low.contains("switched")
+        || low.contains("updated")
+        || low.contains("created")
+        || low.contains("active")
+        || low.contains("cancelled")
+    {
+        MINT
+    } else {
+        (138, 148, 152, 220)
+    }
+}
+
+fn draw_tabular_time(
+    pm: &mut Pixmap,
+    fonts: &Fonts,
+    cache: &mut HashMap<(u8, u32, char), (fontdue::Metrics, Vec<u8>)>,
+    px: f32,
+    x: f32,
+    y: f32,
+    ts: &str,
+    col: (u8, u8, u8, u8),
+    clip: Option<(f32, f32, f32, f32)>,
+) {
+    let mut cx = x;
+    let digit_w = px * 0.58;
+    let colon_w = px * 0.30;
+    for ch in ts.chars() {
+        let cell = if ch == ':' { colon_w } else { digit_w };
+        let mut buf = [0u8; 4];
+        let s = ch.encode_utf8(&mut buf);
+        let gw = measure_text(fonts, cache, 1, px, s, 0.0);
+        draw_text(pm, fonts, cache, 1, px, cx + (cell - gw) * 0.5, y, s, col, 0.0, clip);
+        cx += cell;
+    }
+}
+
 fn render_card(pm: &mut Pixmap, x: f32, y: f32, w: f32, h: f32, r: f32, bg: (u8, u8, u8, u8), border: (u8, u8, u8, u8)) {
     fill_rrect(pm, x, y, w, h, r, bg);
+    // Faint 1px top-edge inner glass highlight on primary cards/modals (never alters outer pure-black edge)
+    if h >= 28.0 && w > r * 2.0 + 6.0 {
+        let hi_x = x + r * 0.7;
+        let hi_w = (w - r * 1.4).max(1.0);
+        fill_rect(pm, hi_x, y + 1.0, hi_w, 1.0, (255, 255, 255, 16));
+    }
     stroke_rrect(pm, x, y, w, h, r, 1.0, border);
 }
 
@@ -1949,8 +2030,8 @@ fn render_page_content(ctx: &mut UiCtx, cw: u32, ch: u32, s: f32, main_x_abs: f3
             if let Some(warn) = ctx.state.config_warning.lock().unwrap().clone() {
                 let wh = 34.0 * s;
                 render_card(&mut pm, pad_x, y, iw, wh, 10.0 * s, DANGER_ROW_BG, DANGER_OUTLINE);
-                let short_w = fit_path_ellipsis(&ctx.fonts, &mut ctx.glyph_cache, 1, 11.0 * s, &warn, iw - 28.0 * s);
-                draw_text(&mut pm, &ctx.fonts, &mut ctx.glyph_cache, 1, 11.0 * s, pad_x + 14.0 * s, y + 21.0 * s, &short_w, DANGER_TEXT, 0.0, None);
+                let short_w = fit_path_ellipsis(&ctx.fonts, &mut ctx.glyph_cache, 1, FS_CAPTION * s, &warn, iw - 28.0 * s);
+                draw_text(&mut pm, &ctx.fonts, &mut ctx.glyph_cache, 1, FS_CAPTION * s, pad_x + 14.0 * s, y + 21.0 * s, &short_w, DANGER_TEXT, 0.0, None);
                 y += wh + 10.0 * s;
             }
 
@@ -2020,7 +2101,7 @@ fn render_page_content(ctx: &mut UiCtx, cw: u32, ch: u32, s: f32, main_x_abs: f3
 
             // Copy icon button (turns mint with checkmark for 1.8s after copy, matching States board!)
             let (h_cc, p_cc) = get_hit_anim(ctx, HitId::CopyCodeIcon);
-            let cc_sc = (1.0 - PRESS_SHRINK * p_cc).clamp(0.92, 1.02);
+            let cc_sc = (1.0 - PRESS_SHRINK_ICON * p_cc).clamp(0.92, 1.02);
             let (cc_bg, cc_border, cc_fg) = if copied_recently {
                 (MINT, MINT, MINT_INK)
             } else {
@@ -2048,7 +2129,7 @@ fn render_page_content(ctx: &mut UiCtx, cw: u32, ch: u32, s: f32, main_x_abs: f3
 
             // Eye icon button
             let (h_ey, p_ey) = get_hit_anim(ctx, HitId::ToggleRevealCode);
-            let ey_sc = (1.0 - PRESS_SHRINK * p_ey).clamp(0.92, 1.02);
+            let ey_sc = (1.0 - PRESS_SHRINK_ICON * p_ey).clamp(0.92, 1.02);
             let ey_bg = lerp_col(lerp_col(SECONDARY, SECONDARY_HOVER, h_ey), SECONDARY_PRESS, p_ey);
             let ex_r = eye_x + ic_sz * (1.0 - ey_sc) * 0.5;
             let ey_r = ic_y + ic_sz * (1.0 - ey_sc) * 0.5;
@@ -2133,11 +2214,11 @@ fn render_page_content(ctx: &mut UiCtx, cw: u32, ch: u32, s: f32, main_x_abs: f3
 
             // Small "Setup guide" link beside Copy connect info
             let sg_lbl = "Setup guide";
-            let sg_w = measure_text(&ctx.fonts, &mut ctx.glyph_cache, 1, 11.5 * s, sg_lbl, 0.0) + 12.0 * s;
+            let sg_w = measure_text(&ctx.fonts, &mut ctx.glyph_cache, 1, FS_CAPTION * s, sg_lbl, 0.0) + FS_BODY * s;
             let sg_x = ci_x + ci_w + 10.0 * s;
             let (h_sg, _p_sg) = get_hit_anim(ctx, HitId::OpenSetupGuide);
             let sg_col = lerp_col(TEXT_MUTED, MINT, h_sg);
-            draw_text_centered(&mut pm, &ctx.fonts, &mut ctx.glyph_cache, 1, 11.5 * s, sg_x, ci_y, sg_w, ci_h, sg_lbl, sg_col);
+            draw_text_centered(&mut pm, &ctx.fonts, &mut ctx.glyph_cache, 1, FS_CAPTION * s, sg_x, ci_y, sg_w, ci_h, sg_lbl, sg_col);
             page_hits.push(HitRect {
                 id: HitId::OpenSetupGuide,
                 x: sg_x,
@@ -2158,13 +2239,13 @@ fn render_page_content(ctx: &mut UiCtx, cw: u32, ch: u32, s: f32, main_x_abs: f3
                 } else {
                     ("No agent connected yet \u{2014} open ", " to get started.")
                 };
-                draw_text(&mut pm, &ctx.fonts, &mut ctx.glyph_cache, 1, 11.0 * s, pad_x + 4.0 * s, y + 13.0 * s, prefix, TEXT_MUTED, 0.0, None);
-                let pw = measure_text(&ctx.fonts, &mut ctx.glyph_cache, 1, 11.0 * s, prefix, 0.0);
-                let lnk_w = measure_text(&ctx.fonts, &mut ctx.glyph_cache, 1, 11.0 * s, "Setup guide", 0.0);
+                draw_text(&mut pm, &ctx.fonts, &mut ctx.glyph_cache, 1, FS_CAPTION * s, pad_x + 4.0 * s, y + 13.0 * s, prefix, TEXT_MUTED, 0.0, None);
+                let pw = measure_text(&ctx.fonts, &mut ctx.glyph_cache, 1, FS_CAPTION * s, prefix, 0.0);
+                let lnk_w = measure_text(&ctx.fonts, &mut ctx.glyph_cache, 1, FS_CAPTION * s, "Setup guide", 0.0);
                 let lnk_col = lerp_col(MINT, MINT_HOVER, h_sg);
-                draw_text(&mut pm, &ctx.fonts, &mut ctx.glyph_cache, 1, 11.0 * s, pad_x + 4.0 * s + pw, y + 13.0 * s, "Setup guide", lnk_col, 0.0, None);
+                draw_text(&mut pm, &ctx.fonts, &mut ctx.glyph_cache, 1, FS_CAPTION * s, pad_x + 4.0 * s + pw, y + 13.0 * s, "Setup guide", lnk_col, 0.0, None);
                 if !suffix.is_empty() {
-                    draw_text(&mut pm, &ctx.fonts, &mut ctx.glyph_cache, 1, 11.0 * s, pad_x + 4.0 * s + pw + lnk_w, y + 13.0 * s, suffix, TEXT_MUTED, 0.0, None);
+                    draw_text(&mut pm, &ctx.fonts, &mut ctx.glyph_cache, 1, FS_CAPTION * s, pad_x + 4.0 * s + pw + lnk_w, y + 13.0 * s, suffix, TEXT_MUTED, 0.0, None);
                 }
                 page_hits.push(HitRect {
                     id: HitId::OpenSetupGuide,
@@ -2196,10 +2277,10 @@ fn render_page_content(ctx: &mut UiCtx, cw: u32, ch: u32, s: f32, main_x_abs: f3
             };
             render_card(&mut pm, pad_x, y, opt_w, mode_h, 12.0 * s, st_bg, st_bdr);
             let st_lbl_col = if !vis_on { MINT } else { TEXT_PRIMARY };
-            draw_text(&mut pm, &ctx.fonts, &mut ctx.glyph_cache, 2, 13.0 * s, pad_x + 14.0 * s, y + 23.0 * s, "Stealth", st_lbl_col, 0.0, None);
-            let st_w = measure_text(&ctx.fonts, &mut ctx.glyph_cache, 2, 13.0 * s, "Stealth", 0.0);
-            draw_text(&mut pm, &ctx.fonts, &mut ctx.glyph_cache, 1, 10.5 * s, pad_x + 20.0 * s + st_w, y + 22.5 * s, "Recommended", MINT, 0.0, None);
-            draw_text(&mut pm, &ctx.fonts, &mut ctx.glyph_cache, 1, 11.0 * s, pad_x + 14.0 * s, y + 42.0 * s, "Fast, runs silently in background", TEXT_MUTED, 0.0, None);
+            draw_text(&mut pm, &ctx.fonts, &mut ctx.glyph_cache, 2, FS_HEAD * s, pad_x + 14.0 * s, y + 23.0 * s, "Stealth", st_lbl_col, 0.0, None);
+            let st_w = measure_text(&ctx.fonts, &mut ctx.glyph_cache, 2, FS_HEAD * s, "Stealth", 0.0);
+            draw_text(&mut pm, &ctx.fonts, &mut ctx.glyph_cache, 1, FS_CAPTION * s, pad_x + 20.0 * s + st_w, y + 22.5 * s, "Recommended", MINT, 0.0, None);
+            draw_text(&mut pm, &ctx.fonts, &mut ctx.glyph_cache, 1, FS_CAPTION * s, pad_x + 14.0 * s, y + 42.0 * s, "Fast, runs silently in background", TEXT_MUTED, 0.0, None);
             // Tiny radio dot top-right
             let rd_d = 14.0 * s;
             let rd_y = y + 12.0 * s;
@@ -2225,8 +2306,8 @@ fn render_page_content(ctx: &mut UiCtx, cw: u32, ch: u32, s: f32, main_x_abs: f3
             };
             render_card(&mut pm, vx, y, opt_w, mode_h, 12.0 * s, vi_bg, vi_bdr);
             let vi_lbl_col = if vis_on { MINT } else { TEXT_PRIMARY };
-            draw_text(&mut pm, &ctx.fonts, &mut ctx.glyph_cache, 2, 13.0 * s, vx + 14.0 * s, y + 23.0 * s, "Visible", vi_lbl_col, 0.0, None);
-            draw_text(&mut pm, &ctx.fonts, &mut ctx.glyph_cache, 1, 11.0 * s, vx + 14.0 * s, y + 42.0 * s, "Fast, shows live notch + command window", TEXT_MUTED, 0.0, None);
+            draw_text(&mut pm, &ctx.fonts, &mut ctx.glyph_cache, 2, FS_HEAD * s, vx + 14.0 * s, y + 23.0 * s, "Visible", vi_lbl_col, 0.0, None);
+            draw_text(&mut pm, &ctx.fonts, &mut ctx.glyph_cache, 1, FS_CAPTION * s, vx + 14.0 * s, y + 42.0 * s, "Fast, shows live notch + command window", TEXT_MUTED, 0.0, None);
             let vi_rd_x = vx + opt_w - 14.0 * s - rd_d;
             stroke_rrect(&mut pm, vi_rd_x, rd_y, rd_d, rd_d, rd_d * 0.5, 1.4 * s, if vis_on { MINT } else { (110, 120, 125, 210) });
             if vis_on {
@@ -2239,7 +2320,7 @@ fn render_page_content(ctx: &mut UiCtx, cw: u32, ch: u32, s: f32, main_x_abs: f3
             // --- Agent activity row (honest copy: Pause blocks all agent actions) ---
             let sh_h = 56.0 * s;
             render_card(&mut pm, pad_x, y, iw, sh_h, 14.0 * s, CARD_BG, CARD_BORDER);
-            draw_text(&mut pm, &ctx.fonts, &mut ctx.glyph_cache, 2, 13.5 * s, cp, y + 23.0 * s, "Agent activity", TEXT_PRIMARY, 0.0, None);
+            draw_text(&mut pm, &ctx.fonts, &mut ctx.glyph_cache, 2, FS_HEAD * s, cp, y + 23.0 * s, "Agent activity", TEXT_PRIMARY, 0.0, None);
             let (dot_col, st_sub, st_col) = if paused {
                 (PAUSED_GREY, "Paused \u{2014} all actions blocked (permissions kept)", TEXT_MUTED)
             } else if server_on && (has_connected || sharing_on) {
@@ -2248,7 +2329,7 @@ fn render_page_content(ctx: &mut UiCtx, cw: u32, ch: u32, s: f32, main_x_abs: f3
                 (PAUSED_GREY, "Waiting for agent", TEXT_MUTED)
             };
             fill_rrect(&mut pm, cp, y + 34.0 * s, 7.0 * s, 7.0 * s, 3.5 * s, dot_col);
-            draw_text(&mut pm, &ctx.fonts, &mut ctx.glyph_cache, 1, 11.5 * s, cp + 12.0 * s, y + 41.0 * s, st_sub, st_col, 0.0, None);
+            draw_text(&mut pm, &ctx.fonts, &mut ctx.glyph_cache, 1, FS_CAPTION * s, cp + FS_BODY * s, y + 41.0 * s, st_sub, st_col, 0.0, None);
             let pb_w = 108.0 * s;
             let (h_pr, p_pr) = get_hit_anim(ctx, HitId::PauseResume);
             draw_button(
@@ -2278,8 +2359,8 @@ fn render_page_content(ctx: &mut UiCtx, cw: u32, ch: u32, s: f32, main_x_abs: f3
             // --- Start with Windows row ---
             let au_h = 54.0 * s;
             render_card(&mut pm, pad_x, y, iw, au_h, 14.0 * s, CARD_BG, CARD_BORDER);
-            draw_text(&mut pm, &ctx.fonts, &mut ctx.glyph_cache, 2, 13.5 * s, cp, y + 23.0 * s, "Start with Windows", TEXT_PRIMARY, 0.0, None);
-            draw_text(&mut pm, &ctx.fonts, &mut ctx.glyph_cache, 1, 11.5 * s, cp, y + 40.0 * s, "Open in tray after sign-in", TEXT_MUTED, 0.0, None);
+            draw_text(&mut pm, &ctx.fonts, &mut ctx.glyph_cache, 2, FS_HEAD * s, cp, y + 23.0 * s, "Start with Windows", TEXT_PRIMARY, 0.0, None);
+            draw_text(&mut pm, &ctx.fonts, &mut ctx.glyph_cache, 1, FS_CAPTION * s, cp, y + 40.0 * s, "Open in tray after sign-in", TEXT_MUTED, 0.0, None);
             let autostart = ctx.state.cfg.lock().unwrap().autostart_bridge;
             let t_auto = get_toggle_pos(ctx, HitId::Autostart, autostart);
             let (h_auto, p_auto) = get_hit_anim(ctx, HitId::Autostart);
@@ -2297,71 +2378,110 @@ fn render_page_content(ctx: &mut UiCtx, cw: u32, ch: u32, s: f32, main_x_abs: f3
             );
             y += au_h + 8.0 * s;
 
-            // --- Activity log card (collapsed by default!) ---
-            let log_bar_h = 44.0 * s;
+            // --- Activity log card (collapsed by default; fits inside 880x620 with zero outer scrollbar) ---
+            let log_bar_h = 42.0 * s;
             let extra_h = LOG_DRAWER_EXTRA_H * ctx.log_anim.pos.clamp(0.0, 1.05) * s;
             let log_card_h = log_bar_h + extra_h;
             let (h_log, p_log) = get_hit_anim(ctx, HitId::ToggleLog);
             let log_bg = lerp_col(CARD_BG, CARD_HOVER, h_log * 0.7 + p_log * 0.25);
             render_card(&mut pm, pad_x, y, iw, log_card_h, 14.0 * s, log_bg, CARD_BORDER);
 
-            draw_text(&mut pm, &ctx.fonts, &mut ctx.glyph_cache, 2, 13.0 * s, cp, y + 26.5 * s, "Activity log", TEXT_PRIMARY, 0.0, None);
+            draw_text(&mut pm, &ctx.fonts, &mut ctx.glyph_cache, 2, FS_HEAD * s, cp, y + 25.5 * s, "Activity log", TEXT_PRIMARY, 0.0, None);
             let log_count = ctx.state.logs.lock().unwrap().len();
             let badge = if ctx.log_expanded {
                 format!("{} entries, collapse", log_count)
             } else {
                 format!("{} entries, expand", log_count)
             };
-            let bw = measure_text(&ctx.fonts, &mut ctx.glyph_cache, 1, 12.0 * s, &badge, 0.0);
+            let bw = measure_text(&ctx.fonts, &mut ctx.glyph_cache, 1, FS_BODY * s, &badge, 0.0);
             let bx = cp + cw_in - bw - 14.0 * s;
-            draw_text(&mut pm, &ctx.fonts, &mut ctx.glyph_cache, 1, 12.0 * s, bx, y + 26.0 * s, &badge, TEXT_MUTED, 0.0, None);
-            draw_chevron_small(&mut pm, cp + cw_in - 4.0 * s, y + 22.0 * s, 4.5 * s, ctx.log_expanded, TEXT_MUTED, 1.4 * s);
-            page_hits.push(HitRect {
-                id: HitId::ToggleLog,
-                x: pad_x,
-                y,
-                w: iw,
-                h: log_bar_h,
-            });
+            draw_text(&mut pm, &ctx.fonts, &mut ctx.glyph_cache, 1, FS_BODY * s, bx, y + 25.5 * s, &badge, TEXT_MUTED, 0.0, None);
+            draw_chevron_small(&mut pm, cp + cw_in - 4.0 * s, y + 21.0 * s, 4.5 * s, ctx.log_expanded, TEXT_MUTED, 1.4 * s);
+
+            // Header hit rect excludes compact Copy / Clear ghost links when expanded
+            let mut toggle_w = iw;
+            if ctx.log_expanded {
+                let clr_lbl = "Clear";
+                let cpy_lbl = "Copy";
+                let clr_w = measure_text(&ctx.fonts, &mut ctx.glyph_cache, 1, FS_CAPTION * s, clr_lbl, 0.0) + 14.0 * s;
+                let cpy_w = measure_text(&ctx.fonts, &mut ctx.glyph_cache, 1, FS_CAPTION * s, cpy_lbl, 0.0) + 14.0 * s;
+                let lnk_h = 22.0 * s;
+                let lnk_y = y + (log_bar_h - lnk_h) * 0.5;
+                let clr_x = bx - 12.0 * s - clr_w;
+                let cpy_x = clr_x - 4.0 * s - cpy_w;
+                let (h_cp, _p_cp) = get_hit_anim(ctx, HitId::LogCopy);
+                let (h_cl, _p_cl) = get_hit_anim(ctx, HitId::LogClear);
+                if h_cp > 0.02 {
+                    fill_rrect(&mut pm, cpy_x, lnk_y, cpy_w, lnk_h, 6.0 * s, (255, 255, 255, (20.0 * h_cp) as u8));
+                }
+                if h_cl > 0.02 {
+                    fill_rrect(&mut pm, clr_x, lnk_y, clr_w, lnk_h, 6.0 * s, (255, 123, 123, (24.0 * h_cl) as u8));
+                }
+                draw_text_centered(&mut pm, &ctx.fonts, &mut ctx.glyph_cache, 1, FS_CAPTION * s, cpy_x, lnk_y, cpy_w, lnk_h, cpy_lbl, lerp_col(TEXT_MUTED, MINT, h_cp));
+                draw_text_centered(&mut pm, &ctx.fonts, &mut ctx.glyph_cache, 1, FS_CAPTION * s, clr_x, lnk_y, clr_w, lnk_h, clr_lbl, lerp_col(TEXT_MUTED, DANGER_TEXT, h_cl));
+                toggle_w = (cpy_x - pad_x - 4.0 * s).max(120.0 * s);
+                page_hits.push(HitRect { id: HitId::ToggleLog, x: pad_x, y, w: toggle_w, h: log_bar_h });
+                page_hits.push(HitRect { id: HitId::ToggleLog, x: bx - 4.0 * s, y, w: (pad_x + iw) - (bx - 4.0 * s), h: log_bar_h });
+                page_hits.push(HitRect { id: HitId::LogCopy, x: cpy_x, y: lnk_y, w: cpy_w, h: lnk_h });
+                page_hits.push(HitRect { id: HitId::LogClear, x: clr_x, y: lnk_y, w: clr_w, h: lnk_h });
+            } else {
+                page_hits.push(HitRect {
+                    id: HitId::ToggleLog,
+                    x: pad_x,
+                    y,
+                    w: toggle_w,
+                    h: log_bar_h,
+                });
+            }
 
             if extra_h > 18.0 * s {
                 let lx = cp;
                 let ly_top = y + log_bar_h;
                 let lw = cw_in;
-                let lh = (extra_h - 10.0 * s).max(1.0);
+                let lh = (extra_h - 8.0 * s).max(1.0);
                 ctx.log_rect = (main_x_abs + lx, top_abs + ly_top, lw, lh);
                 let logs: Vec<String> = ctx.state.logs.lock().unwrap().iter().cloned().collect();
-                let line_h = 26.0 * s;
+                let line_h = 20.5 * s;
                 let sb_w = 6.0 * s;
                 if logs.is_empty() {
-                    draw_text(&mut pm, &ctx.fonts, &mut ctx.glyph_cache, 1, 12.0 * s, lx, ly_top + 22.0 * s, "No activity yet", TEXT_MUTED, 0.0, None);
+                    draw_text(&mut pm, &ctx.fonts, &mut ctx.glyph_cache, 1, FS_BODY * s, lx, ly_top + 20.0 * s, "No activity yet", TEXT_MUTED, 0.0, None);
                     ctx.log_max_scroll = 0.0;
                 } else {
-                    let total_h = logs.len() as f32 * line_h + 6.0 * s;
+                    let total_h = logs.len() as f32 * line_h + 4.0 * s;
                     ctx.log_max_scroll = (total_h - lh).max(0.0);
-                    // Newest entries are rendered at top (iter().rev()), so keep scroll at 0 when near top.
                     if ctx.log_scroll <= 4.0 * s && !ctx.dragging_log_scroll {
                         ctx.log_scroll = 0.0;
                     }
                     ctx.log_scroll = ctx.log_scroll.clamp(0.0, ctx.log_max_scroll);
 
                     let clip_r = (lx, ly_top, lw - sb_w - 10.0 * s, lh);
-                    let fade_a = (ctx.log_anim.pos.clamp(0.0, 1.0) * 255.0).round() as u8;
+                    let fade_f = ctx.log_anim.pos.clamp(0.0, 1.0);
+                    let fade_a = (fade_f * 255.0).round() as u8;
                     let mut lpy = ly_top - ctx.log_scroll;
                     for line in logs.iter().rev() {
-                        if lpy + line_h >= ly_top && lpy <= ly_top + lh {
-                            fill_rect(&mut pm, lx, lpy, lw - sb_w - 10.0 * s, 1.0, (255, 255, 255, (18.0 * ctx.log_anim.pos.clamp(0.0, 1.0)) as u8));
-                            let (ts, msg) = split_log_entry(line);
-                            if !ts.is_empty() {
-                                draw_text(&mut pm, &ctx.fonts, &mut ctx.glyph_cache, 1, 11.5 * s, lx, lpy + 17.5 * s, ts, (163, 173, 177, fade_a), 0.0, Some(clip_r));
-                                draw_text(&mut pm, &ctx.fonts, &mut ctx.glyph_cache, 1, 11.5 * s, lx + 48.0 * s, lpy + 17.5 * s, msg, (255, 255, 255, fade_a), 0.0, Some(clip_r));
-                            } else {
-                                draw_text(&mut pm, &ctx.fonts, &mut ctx.glyph_cache, 1, 11.5 * s, lx, lpy + 17.5 * s, msg, (255, 255, 255, fade_a), 0.0, Some(clip_r));
+                        if lpy + line_h >= ly_top + 2.0 && lpy + 4.0 * s <= ly_top + lh {
+                            if lpy >= ly_top {
+                                fill_rect(&mut pm, lx, lpy, lw - sb_w - 10.0 * s, 1.0, (255, 255, 255, (16.0 * fade_f) as u8));
                             }
+                            let (ts, msg) = split_log_entry(line);
+                            let dc = log_row_dot_color(msg);
+                            let dot_d = 5.5 * s;
+                            let dot_y = lpy + (line_h - dot_d) * 0.5;
+                            if dot_y >= ly_top && dot_y + dot_d <= ly_top + lh {
+                                fill_rrect(&mut pm, lx, dot_y, dot_d, dot_d, dot_d * 0.5, (dc.0, dc.1, dc.2, (dc.3 as f32 * fade_f) as u8));
+                            }
+                            let ts_x = lx + 12.0 * s;
+                            let msg_x = if !ts.is_empty() {
+                                draw_tabular_time(&mut pm, &ctx.fonts, &mut ctx.glyph_cache, FS_CAPTION * s, ts_x, lpy + 14.5 * s, ts, (163, 173, 177, fade_a), Some(clip_r));
+                                ts_x + 56.0 * s
+                            } else {
+                                ts_x
+                            };
+                            draw_text(&mut pm, &ctx.fonts, &mut ctx.glyph_cache, 1, FS_CAPTION * s, msg_x, lpy + 14.5 * s, msg, (255, 255, 255, fade_a), 0.0, Some(clip_r));
                         }
                         lpy += line_h;
                     }
-                    if ctx.log_max_scroll > 0.0 && lh > 28.0 * s {
+                    if ctx.log_max_scroll > 0.0 && lh > 24.0 * s {
                         let tx = lx + lw - sb_w;
                         let ty = ly_top + 4.0 * s;
                         let th = lh - 8.0 * s;
@@ -2387,11 +2507,11 @@ fn render_page_content(ctx: &mut UiCtx, cw: u32, ch: u32, s: f32, main_x_abs: f3
             } else {
                 ctx.log_rect = (0.0, 0.0, 0.0, 0.0);
             }
-            y += log_card_h + 18.0 * s;
+            y += log_card_h + 10.0 * s;
         }
 
         Page::Permissions => {
-            draw_text(&mut pm, &ctx.fonts, &mut ctx.glyph_cache, 0, 22.0 * s, pad_x, y + 26.0 * s, "Permissions", TEXT_PRIMARY, 0.0, None);
+            draw_text(&mut pm, &ctx.fonts, &mut ctx.glyph_cache, 0, FS_TITLE * s, pad_x, y + 26.0 * s, "Permissions", TEXT_PRIMARY, 0.0, None);
             let on_count = [
                 "screen_sharing",
                 "screen_control",
@@ -2405,7 +2525,7 @@ fn render_page_content(ctx: &mut UiCtx, cw: u32, ch: u32, s: f32, main_x_abs: f3
             .filter(|k| ctx.state.perm(k))
             .count();
             let count_txt = format!("{} of 7 ON", on_count);
-            let cw_pill = measure_text(&ctx.fonts, &mut ctx.glyph_cache, 2, 11.5 * s, &count_txt, 0.0) + 22.0 * s;
+            let cw_pill = measure_text(&ctx.fonts, &mut ctx.glyph_cache, 2, FS_CAPTION * s, &count_txt, 0.0) + FS_TITLE * s;
             let ch_pill = 24.0 * s;
             let cx_pill = pad_x + iw - cw_pill;
             let cy_pill = y + 7.0 * s;
@@ -2415,7 +2535,7 @@ fn render_page_content(ctx: &mut UiCtx, cw: u32, ch: u32, s: f32, main_x_abs: f3
                 (CARD_BG, CARD_BORDER, TEXT_MUTED)
             };
             render_card(&mut pm, cx_pill, cy_pill, cw_pill, ch_pill, ch_pill * 0.5, pill_bg, pill_bdr);
-            draw_text_centered(&mut pm, &ctx.fonts, &mut ctx.glyph_cache, 2, 11.5 * s, cx_pill, cy_pill, cw_pill, ch_pill, &count_txt, pill_fg);
+            draw_text_centered(&mut pm, &ctx.fonts, &mut ctx.glyph_cache, 2, FS_CAPTION * s, cx_pill, cy_pill, cw_pill, ch_pill, &count_txt, pill_fg);
             y += 40.0 * s;
 
             // Compact one-click preset bar (excludes Remote Power — its red warning always applies)
@@ -2456,17 +2576,17 @@ fn render_page_content(ctx: &mut UiCtx, cw: u32, ch: u32, s: f32, main_x_abs: f3
             let left_btn_edge = if on_count > 0 {
                 let all_off_x = save_x - 8.0 * s - all_off_w;
                 let (h_ao, p_ao) = get_hit_anim(ctx, HitId::AllPermsOff);
-                draw_button(&mut pm, &mut page_hits, &ctx.fonts, &mut ctx.glyph_cache, h_ao, p_ao, HitId::AllPermsOff, all_off_x, pr_btn_y, all_off_w, pr_btn_h, 8.0 * s, "All off", 11.2 * s, SECONDARY, SECONDARY_HOVER, SECONDARY_PRESS, TEXT_MUTED, Some(CARD_BORDER), true);
+                draw_button(&mut pm, &mut page_hits, &ctx.fonts, &mut ctx.glyph_cache, h_ao, p_ao, HitId::AllPermsOff, all_off_x, pr_btn_y, all_off_w, pr_btn_h, 8.0 * s, "All off", FS_CAPTION * s, SECONDARY, SECONDARY_HOVER, SECONDARY_PRESS, TEXT_MUTED, Some(CARD_BORDER), true);
                 all_off_x
             } else {
                 save_x
             };
             let pr_max_w = (left_btn_edge - (pad_x + 16.0 * s) - 10.0 * s).max(80.0 * s);
-            let pr_disp = fit_path_ellipsis(&ctx.fonts, &mut ctx.glyph_cache, 1, 11.2 * s, &pr_label, pr_max_w);
-            draw_text(&mut pm, &ctx.fonts, &mut ctx.glyph_cache, 1, 11.2 * s, pad_x + 16.0 * s, y + preset_h * 0.5 + 4.0 * s, &pr_disp, TEXT_MUTED, 0.0, None);
+            let pr_disp = fit_path_ellipsis(&ctx.fonts, &mut ctx.glyph_cache, 1, FS_CAPTION * s, &pr_label, pr_max_w);
+            draw_text(&mut pm, &ctx.fonts, &mut ctx.glyph_cache, 1, FS_CAPTION * s, pad_x + FS_MODAL * s, y + preset_h * 0.5 + 4.0 * s, &pr_disp, TEXT_MUTED, 0.0, None);
 
             let (h_sv, p_sv) = get_hit_anim(ctx, HitId::SavePreset);
-            draw_button(&mut pm, &mut page_hits, &ctx.fonts, &mut ctx.glyph_cache, h_sv, p_sv, HitId::SavePreset, save_x, pr_btn_y, save_w, pr_btn_h, 8.0 * s, "Save preset", 11.2 * s, SECONDARY, SECONDARY_HOVER, SECONDARY_PRESS, TEXT_PRIMARY, Some(SECONDARY_BORDER), true);
+            draw_button(&mut pm, &mut page_hits, &ctx.fonts, &mut ctx.glyph_cache, h_sv, p_sv, HitId::SavePreset, save_x, pr_btn_y, save_w, pr_btn_h, 8.0 * s, "Save preset", FS_CAPTION * s, SECONDARY, SECONDARY_HOVER, SECONDARY_PRESS, TEXT_PRIMARY, Some(SECONDARY_BORDER), true);
 
             let has_preset = saved_preset.is_some();
             let can_apply = has_preset && !preset_matches;
@@ -2542,8 +2662,8 @@ fn render_page_content(ctx: &mut UiCtx, cw: u32, ch: u32, s: f32, main_x_abs: f3
                 let rx = pad_x + 18.0 * s;
                 let riw = iw - 36.0 * s;
                 let tcol = if is_power { DANGER_TEXT } else { TEXT_PRIMARY };
-                draw_text(&mut pm, &ctx.fonts, &mut ctx.glyph_cache, 2, 13.0 * s, rx, y + 21.5 * s, title, tcol, 0.0, None);
-                draw_text(&mut pm, &ctx.fonts, &mut ctx.glyph_cache, 1, 11.0 * s, rx, y + 38.5 * s, desc, TEXT_MUTED, 0.0, None);
+                draw_text(&mut pm, &ctx.fonts, &mut ctx.glyph_cache, 2, FS_HEAD * s, rx, y + 21.5 * s, title, tcol, 0.0, None);
+                draw_text(&mut pm, &ctx.fonts, &mut ctx.glyph_cache, 1, FS_CAPTION * s, rx, y + 38.5 * s, desc, TEXT_MUTED, 0.0, None);
 
                 if is_files {
                     // Folder path + Change + Reset to default all on ONE horizontal line!
@@ -2562,7 +2682,7 @@ fn render_page_content(ctx: &mut UiCtx, cw: u32, ch: u32, s: f32, main_x_abs: f3
                         &folder,
                         path_max_w,
                     );
-                    draw_text(&mut pm, &ctx.fonts, &mut ctx.glyph_cache, 1, 11.0 * s, rx, btn_y + 18.0 * s, &path_disp, TEXT_PRIMARY, 0.0, None);
+                    draw_text(&mut pm, &ctx.fonts, &mut ctx.glyph_cache, 1, FS_CAPTION * s, rx, btn_y + 18.0 * s, &path_disp, TEXT_PRIMARY, 0.0, None);
 
                     let (h_ch, p_ch) = get_hit_anim(ctx, HitId::ChangeFolder);
                     draw_button(
@@ -2634,7 +2754,7 @@ fn render_page_content(ctx: &mut UiCtx, cw: u32, ch: u32, s: f32, main_x_abs: f3
         }
 
         Page::About => {
-            draw_text(&mut pm, &ctx.fonts, &mut ctx.glyph_cache, 0, 22.0 * s, pad_x, y + 26.0 * s, "About", TEXT_PRIMARY, 0.0, None);
+            draw_text(&mut pm, &ctx.fonts, &mut ctx.glyph_cache, 0, FS_TITLE * s, pad_x, y + 26.0 * s, "About", TEXT_PRIMARY, 0.0, None);
             y += 46.0 * s;
 
             let upd = ctx.state.update_status.lock().unwrap().clone();
@@ -2647,16 +2767,16 @@ fn render_page_content(ctx: &mut UiCtx, cw: u32, ch: u32, s: f32, main_x_abs: f3
             let icon_y = y + 20.0 * s;
             ctx.about_hero_icon = Some((main_x_abs + icon_x, top_abs + icon_y, icon_sz));
 
-            draw_text_centered(&mut pm, &ctx.fonts, &mut ctx.glyph_cache, 0, 16.5 * s, pad_x, y + 74.0 * s, iw, 22.0 * s, APP_NAME, TEXT_PRIMARY);
+            draw_text_centered(&mut pm, &ctx.fonts, &mut ctx.glyph_cache, 0, FS_MODAL * s, pad_x, y + 74.0 * s, iw, 22.0 * s, APP_NAME, TEXT_PRIMARY);
             let v_title = format!("Version {}", VERSION);
-            draw_text_centered(&mut pm, &ctx.fonts, &mut ctx.glyph_cache, 2, 12.5 * s, pad_x, y + 97.0 * s, iw, 18.0 * s, &v_title, TEXT_MUTED);
+            draw_text_centered(&mut pm, &ctx.fonts, &mut ctx.glyph_cache, 2, FS_BODY * s, pad_x, y + 97.0 * s, iw, 18.0 * s, &v_title, TEXT_MUTED);
 
             let by = y + 144.0 * s;
             let bh = 36.0 * s;
             match &upd {
                 UpdateStatus::Available(info) => {
                     let sub = format!("{} {} is here", APP_NAME, info.version);
-                    draw_text_centered(&mut pm, &ctx.fonts, &mut ctx.glyph_cache, 1, 11.5 * s, pad_x, y + 116.0 * s, iw, 18.0 * s, &sub, MINT);
+                    draw_text_centered(&mut pm, &ctx.fonts, &mut ctx.glyph_cache, 1, FS_CAPTION * s, pad_x, y + 116.0 * s, iw, 18.0 * s, &sub, MINT);
                     let w1 = 112.0 * s;
                     let w2 = 104.0 * s;
                     let w3 = 108.0 * s;
@@ -2664,11 +2784,11 @@ fn render_page_content(ctx: &mut UiCtx, cw: u32, ch: u32, s: f32, main_x_abs: f3
                     let total_w = w1 + w2 + w3 + gap * 2.0;
                     let bx = pad_x + (iw - total_w) * 0.5;
                     let (h_sn, p_sn) = get_hit_anim(ctx, HitId::SeeWhatsNew);
-                    draw_button(&mut pm, &mut page_hits, &ctx.fonts, &mut ctx.glyph_cache, h_sn, p_sn, HitId::SeeWhatsNew, bx, by, w1, bh, 10.0 * s, "What's new", 12.0 * s, SECONDARY, SECONDARY_HOVER, SECONDARY_PRESS, TEXT_PRIMARY, Some(SECONDARY_BORDER), true);
+                    draw_button(&mut pm, &mut page_hits, &ctx.fonts, &mut ctx.glyph_cache, h_sn, p_sn, HitId::SeeWhatsNew, bx, by, w1, bh, 10.0 * s, "What's new", FS_BODY * s, SECONDARY, SECONDARY_HOVER, SECONDARY_PRESS, TEXT_PRIMARY, Some(SECONDARY_BORDER), true);
                     let (h_u, p_u) = get_hit_anim(ctx, HitId::DoUpdate);
-                    draw_button(&mut pm, &mut page_hits, &ctx.fonts, &mut ctx.glyph_cache, h_u, p_u, HitId::DoUpdate, bx + w1 + gap, by, w2, bh, 10.0 * s, "Update", 12.0 * s, MINT, MINT_HOVER, MINT_PRESS, MINT_INK, Some(MINT), true);
+                    draw_button(&mut pm, &mut page_hits, &ctx.fonts, &mut ctx.glyph_cache, h_u, p_u, HitId::DoUpdate, bx + w1 + gap, by, w2, bh, 10.0 * s, "Update", FS_BODY * s, MINT, MINT_HOVER, MINT_PRESS, MINT_INK, Some(MINT), true);
                     let (h_cn, p_cn) = get_hit_anim(ctx, HitId::CheckUpdatesNow);
-                    draw_button(&mut pm, &mut page_hits, &ctx.fonts, &mut ctx.glyph_cache, h_cn, p_cn, HitId::CheckUpdatesNow, bx + w1 + w2 + gap * 2.0, by, w3, bh, 10.0 * s, "Check now", 12.0 * s, SECONDARY, SECONDARY_HOVER, SECONDARY_PRESS, TEXT_PRIMARY, Some(SECONDARY_BORDER), true);
+                    draw_button(&mut pm, &mut page_hits, &ctx.fonts, &mut ctx.glyph_cache, h_cn, p_cn, HitId::CheckUpdatesNow, bx + w1 + w2 + gap * 2.0, by, w3, bh, 10.0 * s, "Check now", FS_BODY * s, SECONDARY, SECONDARY_HOVER, SECONDARY_PRESS, TEXT_PRIMARY, Some(SECONDARY_BORDER), true);
                 }
                 UpdateStatus::Downloading {
                     version,
@@ -2681,47 +2801,47 @@ fn render_page_content(ctx: &mut UiCtx, cw: u32, ch: u32, s: f32, main_x_abs: f3
                         0.0
                     };
                     let sub = format!("Downloading {} {}...", APP_NAME, version);
-                    draw_text_centered(&mut pm, &ctx.fonts, &mut ctx.glyph_cache, 1, 11.5 * s, pad_x, y + 116.0 * s, iw, 18.0 * s, &sub, TEXT_MUTED);
+                    draw_text_centered(&mut pm, &ctx.fonts, &mut ctx.glyph_cache, 1, FS_CAPTION * s, pad_x, y + 116.0 * s, iw, 18.0 * s, &sub, TEXT_MUTED);
                     let pw_b = 186.0 * s;
                     let bx = pad_x + (iw - pw_b) * 0.5;
                     render_card(&mut pm, bx, by, pw_b, bh, 10.0 * s, PROG_TRACK, SECONDARY_BORDER);
                     let fw = (pw_b * (pct / 100.0)).max(12.0 * s).min(pw_b);
                     fill_rrect(&mut pm, bx, by, fw, bh, 10.0 * s, PROG_FILL);
                     let lbl = format!("Downloading {:.0}%", pct);
-                    draw_text_centered(&mut pm, &ctx.fonts, &mut ctx.glyph_cache, 2, 12.0 * s, bx, by, pw_b, bh, &lbl, TEXT_PRIMARY);
+                    draw_text_centered(&mut pm, &ctx.fonts, &mut ctx.glyph_cache, 2, FS_BODY * s, bx, by, pw_b, bh, &lbl, TEXT_PRIMARY);
                 }
                 UpdateStatus::Checking => {
-                    draw_text_centered(&mut pm, &ctx.fonts, &mut ctx.glyph_cache, 1, 11.5 * s, pad_x, y + 116.0 * s, iw, 18.0 * s, "Checking for new versions...", TEXT_MUTED);
+                    draw_text_centered(&mut pm, &ctx.fonts, &mut ctx.glyph_cache, 1, FS_CAPTION * s, pad_x, y + 116.0 * s, iw, 18.0 * s, "Checking for new versions...", TEXT_MUTED);
                     let w1 = 114.0 * s;
                     let w2 = 114.0 * s;
                     let gap = 10.0 * s;
                     let bx = pad_x + (iw - (w1 + w2 + gap)) * 0.5;
-                    draw_button(&mut pm, &mut page_hits, &ctx.fonts, &mut ctx.glyph_cache, 0.0, 0.0, HitId::CheckUpdatesNow, bx, by, w1, bh, 10.0 * s, "Checking...", 12.0 * s, SECONDARY, SECONDARY, SECONDARY, TEXT_MUTED, Some(SECONDARY_BORDER), false);
+                    draw_button(&mut pm, &mut page_hits, &ctx.fonts, &mut ctx.glyph_cache, 0.0, 0.0, HitId::CheckUpdatesNow, bx, by, w1, bh, 10.0 * s, "Checking...", FS_BODY * s, SECONDARY, SECONDARY, SECONDARY, TEXT_MUTED, Some(SECONDARY_BORDER), false);
                     let (h_sn, p_sn) = get_hit_anim(ctx, HitId::SeeWhatsNew);
-                    draw_button(&mut pm, &mut page_hits, &ctx.fonts, &mut ctx.glyph_cache, h_sn, p_sn, HitId::SeeWhatsNew, bx + w1 + gap, by, w2, bh, 10.0 * s, "What's new", 12.0 * s, SECONDARY, SECONDARY_HOVER, SECONDARY_PRESS, TEXT_PRIMARY, Some(SECONDARY_BORDER), true);
+                    draw_button(&mut pm, &mut page_hits, &ctx.fonts, &mut ctx.glyph_cache, h_sn, p_sn, HitId::SeeWhatsNew, bx + w1 + gap, by, w2, bh, 10.0 * s, "What's new", FS_BODY * s, SECONDARY, SECONDARY_HOVER, SECONDARY_PRESS, TEXT_PRIMARY, Some(SECONDARY_BORDER), true);
                 }
                 UpdateStatus::Error(_err) => {
                     let msg = format!("Update failed. Version {} keeps running.", VERSION);
-                    draw_text_centered(&mut pm, &ctx.fonts, &mut ctx.glyph_cache, 1, 11.5 * s, pad_x + 12.0 * s, y + 116.0 * s, iw - 24.0 * s, 18.0 * s, &msg, DANGER_TEXT);
+                    draw_text_centered(&mut pm, &ctx.fonts, &mut ctx.glyph_cache, 1, FS_CAPTION * s, pad_x + FS_BODY * s, y + 116.0 * s, iw - 24.0 * s, 18.0 * s, &msg, DANGER_TEXT);
                     let w1 = 114.0 * s;
                     let w2 = 114.0 * s;
                     let gap = 10.0 * s;
                     let bx = pad_x + (iw - (w1 + w2 + gap)) * 0.5;
                     let (h_cn, p_cn) = get_hit_anim(ctx, HitId::CheckUpdatesNow);
-                    draw_button(&mut pm, &mut page_hits, &ctx.fonts, &mut ctx.glyph_cache, h_cn, p_cn, HitId::CheckUpdatesNow, bx, by, w1, bh, 10.0 * s, "Check now", 12.0 * s, SECONDARY, SECONDARY_HOVER, SECONDARY_PRESS, TEXT_PRIMARY, Some(SECONDARY_BORDER), true);
+                    draw_button(&mut pm, &mut page_hits, &ctx.fonts, &mut ctx.glyph_cache, h_cn, p_cn, HitId::CheckUpdatesNow, bx, by, w1, bh, 10.0 * s, "Check now", FS_BODY * s, SECONDARY, SECONDARY_HOVER, SECONDARY_PRESS, TEXT_PRIMARY, Some(SECONDARY_BORDER), true);
                     let (h_sn, p_sn) = get_hit_anim(ctx, HitId::SeeWhatsNew);
-                    draw_button(&mut pm, &mut page_hits, &ctx.fonts, &mut ctx.glyph_cache, h_sn, p_sn, HitId::SeeWhatsNew, bx + w1 + gap, by, w2, bh, 10.0 * s, "What's new", 12.0 * s, SECONDARY, SECONDARY_HOVER, SECONDARY_PRESS, TEXT_PRIMARY, Some(SECONDARY_BORDER), true);
+                    draw_button(&mut pm, &mut page_hits, &ctx.fonts, &mut ctx.glyph_cache, h_sn, p_sn, HitId::SeeWhatsNew, bx + w1 + gap, by, w2, bh, 10.0 * s, "What's new", FS_BODY * s, SECONDARY, SECONDARY_HOVER, SECONDARY_PRESS, TEXT_PRIMARY, Some(SECONDARY_BORDER), true);
                 }
                 UpdateStatus::UpToDate | UpdateStatus::Idle => {
-                    draw_text_centered(&mut pm, &ctx.fonts, &mut ctx.glyph_cache, 1, 11.5 * s, pad_x, y + 116.0 * s, iw, 18.0 * s, "You are on the latest version", TEXT_MUTED);
+                    draw_text_centered(&mut pm, &ctx.fonts, &mut ctx.glyph_cache, 1, FS_CAPTION * s, pad_x, y + 116.0 * s, iw, 18.0 * s, "You are on the latest version", TEXT_MUTED);
                     let w1 = 114.0 * s;
                     let w2 = 114.0 * s;
                     let gap = 10.0 * s;
                     let bx = pad_x + (iw - (w1 + w2 + gap)) * 0.5;
                     let (h_cn, p_cn) = get_hit_anim(ctx, HitId::CheckUpdatesNow);
-                    draw_button(&mut pm, &mut page_hits, &ctx.fonts, &mut ctx.glyph_cache, h_cn, p_cn, HitId::CheckUpdatesNow, bx, by, w1, bh, 10.0 * s, "Check now", 12.0 * s, SECONDARY, SECONDARY_HOVER, SECONDARY_PRESS, TEXT_PRIMARY, Some(SECONDARY_BORDER), true);
+                    draw_button(&mut pm, &mut page_hits, &ctx.fonts, &mut ctx.glyph_cache, h_cn, p_cn, HitId::CheckUpdatesNow, bx, by, w1, bh, 10.0 * s, "Check now", FS_BODY * s, SECONDARY, SECONDARY_HOVER, SECONDARY_PRESS, TEXT_PRIMARY, Some(SECONDARY_BORDER), true);
                     let (h_sn, p_sn) = get_hit_anim(ctx, HitId::SeeWhatsNew);
-                    draw_button(&mut pm, &mut page_hits, &ctx.fonts, &mut ctx.glyph_cache, h_sn, p_sn, HitId::SeeWhatsNew, bx + w1 + gap, by, w2, bh, 10.0 * s, "What's new", 12.0 * s, SECONDARY, SECONDARY_HOVER, SECONDARY_PRESS, TEXT_PRIMARY, Some(SECONDARY_BORDER), true);
+                    draw_button(&mut pm, &mut page_hits, &ctx.fonts, &mut ctx.glyph_cache, h_sn, p_sn, HitId::SeeWhatsNew, bx + w1 + gap, by, w2, bh, 10.0 * s, "What's new", FS_BODY * s, SECONDARY, SECONDARY_HOVER, SECONDARY_PRESS, TEXT_PRIMARY, Some(SECONDARY_BORDER), true);
                 }
             }
             y += hero_h + 10.0 * s;
@@ -2732,7 +2852,7 @@ fn render_page_content(ctx: &mut UiCtx, cw: u32, ch: u32, s: f32, main_x_abs: f3
             // Compact links row: GitHub & Report an issue
             let lk_h = 46.0 * s;
             render_card(&mut pm, pad_x, y, iw, lk_h, 14.0 * s, CARD_BG, CARD_BORDER);
-            draw_text(&mut pm, &ctx.fonts, &mut ctx.glyph_cache, 2, 13.0 * s, card_x, y + lk_h * 0.5 + 4.5 * s, "Links", TEXT_PRIMARY, 0.0, None);
+            draw_text(&mut pm, &ctx.fonts, &mut ctx.glyph_cache, 2, FS_HEAD * s, card_x, y + lk_h * 0.5 + 4.5 * s, "Links", TEXT_PRIMARY, 0.0, None);
             let ri_w = 128.0 * s;
             let gh_w = 92.0 * s;
             let lk_bh = 28.0 * s;
@@ -2740,16 +2860,16 @@ fn render_page_content(ctx: &mut UiCtx, cw: u32, ch: u32, s: f32, main_x_abs: f3
             let ri_x = card_x + card_iw - ri_w;
             let gh_x = ri_x - 8.0 * s - gh_w;
             let (h_gh, p_gh) = get_hit_anim(ctx, HitId::AboutGitHub);
-            draw_button(&mut pm, &mut page_hits, &ctx.fonts, &mut ctx.glyph_cache, h_gh, p_gh, HitId::AboutGitHub, gh_x, lk_by, gh_w, lk_bh, 8.0 * s, "GitHub", 11.5 * s, SECONDARY, SECONDARY_HOVER, SECONDARY_PRESS, TEXT_PRIMARY, Some(SECONDARY_BORDER), true);
+            draw_button(&mut pm, &mut page_hits, &ctx.fonts, &mut ctx.glyph_cache, h_gh, p_gh, HitId::AboutGitHub, gh_x, lk_by, gh_w, lk_bh, 8.0 * s, "GitHub", FS_CAPTION * s, SECONDARY, SECONDARY_HOVER, SECONDARY_PRESS, TEXT_PRIMARY, Some(SECONDARY_BORDER), true);
             let (h_ri, p_ri) = get_hit_anim(ctx, HitId::AboutReportIssue);
-            draw_button(&mut pm, &mut page_hits, &ctx.fonts, &mut ctx.glyph_cache, h_ri, p_ri, HitId::AboutReportIssue, ri_x, lk_by, ri_w, lk_bh, 8.0 * s, "Report an issue", 11.5 * s, SECONDARY, SECONDARY_HOVER, SECONDARY_PRESS, TEXT_PRIMARY, Some(SECONDARY_BORDER), true);
+            draw_button(&mut pm, &mut page_hits, &ctx.fonts, &mut ctx.glyph_cache, h_ri, p_ri, HitId::AboutReportIssue, ri_x, lk_by, ri_w, lk_bh, 8.0 * s, "Report an issue", FS_CAPTION * s, SECONDARY, SECONDARY_HOVER, SECONDARY_PRESS, TEXT_PRIMARY, Some(SECONDARY_BORDER), true);
             y += lk_h + 10.0 * s;
 
             // Look for new versions toggle row
             let cu_h = 62.0 * s;
             render_card(&mut pm, pad_x, y, iw, cu_h, 14.0 * s, CARD_BG, CARD_BORDER);
-            draw_text(&mut pm, &ctx.fonts, &mut ctx.glyph_cache, 2, 13.5 * s, card_x, y + 25.0 * s, "Look for new versions", TEXT_PRIMARY, 0.0, None);
-            draw_text(&mut pm, &ctx.fonts, &mut ctx.glyph_cache, 1, 11.5 * s, card_x, y + 44.0 * s, "Asks GitHub a few times a day; nothing is installed by itself", TEXT_MUTED, 0.0, None);
+            draw_text(&mut pm, &ctx.fonts, &mut ctx.glyph_cache, 2, FS_HEAD * s, card_x, y + 25.0 * s, "Look for new versions", TEXT_PRIMARY, 0.0, None);
+            draw_text(&mut pm, &ctx.fonts, &mut ctx.glyph_cache, 1, FS_CAPTION * s, card_x, y + 44.0 * s, "Asks GitHub a few times a day; nothing is installed by itself", TEXT_MUTED, 0.0, None);
             let cu_on = ctx.state.cfg.lock().unwrap().check_updates;
             let t_cu = get_toggle_pos(ctx, HitId::ToggleCheckUpdates, cu_on);
             let (h_cu, p_cu) = get_hit_anim(ctx, HitId::ToggleCheckUpdates);
@@ -2759,28 +2879,28 @@ fn render_page_content(ctx: &mut UiCtx, cw: u32, ch: u32, s: f32, main_x_abs: f3
             // Quit row
             let q_h = 58.0 * s;
             render_card(&mut pm, pad_x, y, iw, q_h, 14.0 * s, CARD_BG, CARD_BORDER);
-            draw_text(&mut pm, &ctx.fonts, &mut ctx.glyph_cache, 2, 13.5 * s, card_x, y + 24.0 * s, "Quit", TEXT_PRIMARY, 0.0, None);
-            draw_text(&mut pm, &ctx.fonts, &mut ctx.glyph_cache, 1, 11.5 * s, card_x, y + 42.0 * s, "Closes the app and stops the background server", TEXT_MUTED, 0.0, None);
+            draw_text(&mut pm, &ctx.fonts, &mut ctx.glyph_cache, 2, FS_HEAD * s, card_x, y + 24.0 * s, "Quit", TEXT_PRIMARY, 0.0, None);
+            draw_text(&mut pm, &ctx.fonts, &mut ctx.glyph_cache, 1, FS_CAPTION * s, card_x, y + 42.0 * s, "Closes the app and stops the background server", TEXT_MUTED, 0.0, None);
             let (h_q, p_q) = get_hit_anim(ctx, HitId::QuitApp);
-            draw_button(&mut pm, &mut page_hits, &ctx.fonts, &mut ctx.glyph_cache, h_q, p_q, HitId::QuitApp, card_x + card_iw - 110.0 * s, y + 11.0 * s, 110.0 * s, 36.0 * s, 10.0 * s, "Quit", 12.5 * s, SECONDARY, SECONDARY_HOVER, SECONDARY_PRESS, TEXT_PRIMARY, Some(SECONDARY_BORDER), true);
+            draw_button(&mut pm, &mut page_hits, &ctx.fonts, &mut ctx.glyph_cache, h_q, p_q, HitId::QuitApp, card_x + card_iw - 110.0 * s, y + 11.0 * s, 110.0 * s, 36.0 * s, 10.0 * s, "Quit", FS_BODY * s, SECONDARY, SECONDARY_HOVER, SECONDARY_PRESS, TEXT_PRIMARY, Some(SECONDARY_BORDER), true);
             y += q_h + 12.0 * s;
 
             // MIT licence line
-            draw_text(&mut pm, &ctx.fonts, &mut ctx.glyph_cache, 1, 11.5 * s, pad_x + 2.0 * s, y + 10.0 * s, "Free software under the MIT licence.", TEXT_MUTED, 0.0, None);
+            draw_text(&mut pm, &ctx.fonts, &mut ctx.glyph_cache, 1, FS_CAPTION * s, pad_x + 2.0 * s, y + 11.0 * s, "Free software under the MIT licence.", TEXT_MUTED, 0.0, None);
             y += 24.0 * s;
 
             // Bottom centered: "Made with <vector heart> by Sushil"
             let left_txt = "Made with ";
             let right_txt = " by Sushil";
-            let lw_t = measure_text(&ctx.fonts, &mut ctx.glyph_cache, 1, 11.0 * s, left_txt, 0.0);
-            let rw_t = measure_text(&ctx.fonts, &mut ctx.glyph_cache, 1, 11.0 * s, right_txt, 0.0);
+            let lw_t = measure_text(&ctx.fonts, &mut ctx.glyph_cache, 1, FS_CAPTION * s, left_txt, 0.0);
+            let rw_t = measure_text(&ctx.fonts, &mut ctx.glyph_cache, 1, FS_CAPTION * s, right_txt, 0.0);
             let heart_sz = 11.0 * s;
             let total_ft = lw_t + heart_sz + 3.0 * s + rw_t;
             let fx = pad_x + (iw - total_ft) * 0.5;
             let fy = y + 10.0 * s;
-            draw_text(&mut pm, &ctx.fonts, &mut ctx.glyph_cache, 1, 11.0 * s, fx, fy, left_txt, TEXT_MUTED, 0.0, None);
+            draw_text(&mut pm, &ctx.fonts, &mut ctx.glyph_cache, 1, FS_CAPTION * s, fx, fy, left_txt, TEXT_MUTED, 0.0, None);
             draw_heart(&mut pm, fx + lw_t + heart_sz * 0.5 + 1.0 * s, fy - 3.6 * s, heart_sz, HEART_RED);
-            draw_text(&mut pm, &ctx.fonts, &mut ctx.glyph_cache, 1, 11.0 * s, fx + lw_t + heart_sz + 3.0 * s, fy, right_txt, TEXT_MUTED, 0.0, None);
+            draw_text(&mut pm, &ctx.fonts, &mut ctx.glyph_cache, 1, FS_CAPTION * s, fx + lw_t + heart_sz + 3.0 * s, fy, right_txt, TEXT_MUTED, 0.0, None);
             y += 18.0 * s;
         }
     }
@@ -2852,7 +2972,7 @@ fn render_dashboard(ctx: &mut UiCtx) -> Option<Pixmap> {
     fill_rect(&mut pm, sb_w - 1.0, 0.0, 1.0, hf, SIDEBAR_DIVIDER);
 
     // Top brand row — app name ("AgentToPC")
-    draw_text(&mut pm, &ctx.fonts, &mut ctx.glyph_cache, 0, 15.0 * s, 50.0 * s, 35.0 * s, APP_NAME, TEXT_PRIMARY, 0.0, None);
+    draw_text(&mut pm, &ctx.fonts, &mut ctx.glyph_cache, 0, FS_MODAL * s, 50.0 * s, 35.0 * s, APP_NAME, TEXT_PRIMARY, 0.0, None);
 
     // Nav items: General, Permissions, About
     let has_update = ctx.state.available_update.lock().unwrap().is_some();
@@ -2935,7 +3055,7 @@ fn render_dashboard(ctx: &mut UiCtx) -> Option<Pixmap> {
         (MINT, "Connected \u{00B7} Stealth")
     };
     fill_rrect(&mut pm, nav_x + 4.0 * s, status_y + 5.5 * s, 7.0 * s, 7.0 * s, 3.5 * s, sb_dot);
-    draw_text(&mut pm, &ctx.fonts, &mut ctx.glyph_cache, 1, 11.5 * s, nav_x + 17.0 * s, status_y + 12.5 * s, sb_txt, TEXT_MUTED, 0.0, None);
+    draw_text(&mut pm, &ctx.fonts, &mut ctx.glyph_cache, 1, FS_CAPTION * s, nav_x + 17.0 * s, status_y + 12.0 * s, sb_txt, TEXT_MUTED, 0.0, None);
 
     fill_rect(&mut pm, nav_x, div_y, nav_w, 1.0, SIDEBAR_DIVIDER);
 
@@ -2992,19 +3112,19 @@ fn render_dashboard(ctx: &mut UiCtx) -> Option<Pixmap> {
     let cap_pad = 10.0 * s;
     let cap_gap = 4.0 * s;
     let cap_ws: [f32; 3] = [
-        measure_text(&ctx.fonts, &mut ctx.glyph_cache, 1, 10.0 * s, caps[0], 0.0) + cap_pad,
-        measure_text(&ctx.fonts, &mut ctx.glyph_cache, 1, 10.0 * s, caps[1], 0.0) + cap_pad,
-        measure_text(&ctx.fonts, &mut ctx.glyph_cache, 1, 10.0 * s, caps[2], 0.0) + cap_pad,
+        measure_text(&ctx.fonts, &mut ctx.glyph_cache, 1, FS_CAPTION * s, caps[0], 0.0) + cap_pad,
+        measure_text(&ctx.fonts, &mut ctx.glyph_cache, 1, FS_CAPTION * s, caps[1], 0.0) + cap_pad,
+        measure_text(&ctx.fonts, &mut ctx.glyph_cache, 1, FS_CAPTION * s, caps[2], 0.0) + cap_pad,
     ];
-    let plus_w = measure_text(&ctx.fonts, &mut ctx.glyph_cache, 1, 10.0 * s, "+", 0.0) + cap_gap * 2.0;
+    let plus_w = measure_text(&ctx.fonts, &mut ctx.glyph_cache, 1, FS_CAPTION * s, "+", 0.0) + cap_gap * 2.0;
     let caps_total = cap_ws[0] + cap_ws[1] + cap_ws[2] + plus_w * 2.0;
     let mut kx = nav_x + (nav_w - caps_total) * 0.5;
     for i in 0..3 {
         render_card(&mut pm, kx, keycap_y, cap_ws[i], keycap_h, 4.5 * s, (22, 26, 29, 240), (255, 255, 255, 34));
-        draw_text_centered(&mut pm, &ctx.fonts, &mut ctx.glyph_cache, 1, 10.0 * s, kx, keycap_y - 0.5 * s, cap_ws[i], keycap_h, caps[i], TEXT_MUTED);
+        draw_text_centered(&mut pm, &ctx.fonts, &mut ctx.glyph_cache, 1, FS_CAPTION * s, kx, keycap_y - 0.5 * s, cap_ws[i], keycap_h, caps[i], TEXT_MUTED);
         kx += cap_ws[i];
         if i < 2 {
-            draw_text_centered(&mut pm, &ctx.fonts, &mut ctx.glyph_cache, 1, 10.0 * s, kx, keycap_y - 0.5 * s, plus_w, keycap_h, "+", (118, 128, 132, 200));
+            draw_text_centered(&mut pm, &ctx.fonts, &mut ctx.glyph_cache, 1, FS_CAPTION * s, kx, keycap_y - 0.5 * s, plus_w, keycap_h, "+", (118, 128, 132, 200));
             kx += plus_w;
         }
     }
@@ -3103,12 +3223,12 @@ fn render_dashboard(ctx: &mut UiCtx) -> Option<Pixmap> {
         if show_tip {
             if let (Some(text), Some(hid)) = (tip_txt, ctx.hovered) {
                 if let Some(hr) = ctx.hits.iter().find(|r| r.id == hid) {
-                    let tw = measure_text(&ctx.fonts, &mut ctx.glyph_cache, 1, 11.0 * s, text, 0.0) + 16.0 * s;
+                    let tw = measure_text(&ctx.fonts, &mut ctx.glyph_cache, 1, FS_CAPTION * s, text, 0.0) + FS_MODAL * s;
                     let th = 24.0 * s;
                     let tx = (hr.x + (hr.w - tw) * 0.5).clamp(8.0 * s, wf - tw - 8.0 * s);
                     let ty = (hr.y - th - 6.0 * s).max(4.0 * s);
                     render_card(&mut pm, tx, ty, tw, th, 6.0 * s, TOOLTIP_BG, TOOLTIP_BORDER);
-                    draw_text_centered(&mut pm, &ctx.fonts, &mut ctx.glyph_cache, 1, 11.0 * s, tx, ty, tw, th, text, TEXT_PRIMARY);
+                    draw_text_centered(&mut pm, &ctx.fonts, &mut ctx.glyph_cache, 1, FS_CAPTION * s, tx, ty, tw, th, text, TEXT_PRIMARY);
                 }
             }
         }
@@ -3134,7 +3254,7 @@ fn render_dashboard(ctx: &mut UiCtx) -> Option<Pixmap> {
             };
             let th = 32.0 * s;
             let icon_space = 18.0 * s;
-            let tw = icon_space + measure_text(&ctx.fonts, &mut ctx.glyph_cache, 2, 12.0 * s, msg, 0.0) + 26.0 * s;
+            let tw = icon_space + measure_text(&ctx.fonts, &mut ctx.glyph_cache, 2, FS_BODY * s, msg, 0.0) + 26.0 * s;
             let tx = sb_w + (wf - sb_w - tw) * 0.5;
             let slide = (1.0 - fade_t) * 8.0 * s;
             let ty = hf - 48.0 * s + slide;
@@ -3147,7 +3267,7 @@ fn render_dashboard(ctx: &mut UiCtx) -> Option<Pixmap> {
             } else {
                 draw_checkmark(&mut pm, tx + 17.0 * s, ty + th * 0.5, 10.5 * s, (126, 226, 184, a(255)), 1.7 * s);
             }
-            draw_text(&mut pm, &ctx.fonts, &mut ctx.glyph_cache, 2, 12.0 * s, tx + 13.0 * s + icon_space, ty + th * 0.5 + 4.0 * s, msg, (255, 255, 255, a(255)), 0.0, None);
+            draw_text(&mut pm, &ctx.fonts, &mut ctx.glyph_cache, 2, FS_BODY * s, tx + FS_HEAD * s + icon_space, ty + th * 0.5 + 4.0 * s, msg, (255, 255, 255, a(255)), 0.0, None);
         }
     }
 
@@ -3160,7 +3280,7 @@ fn render_dashboard(ctx: &mut UiCtx) -> Option<Pixmap> {
         let mx = (wf - mw) * 0.5;
         let my = (hf - mh) * 0.5;
         render_card(&mut pm, mx, my, mw, mh, 14.0 * s, (18, 22, 24, 255), DANGER_OUTLINE);
-        draw_text(&mut pm, &ctx.fonts, &mut ctx.glyph_cache, 2, 16.5 * s, mx + 24.0 * s, my + 38.0 * s, "Turn on Remote Power?", DANGER_TEXT, 0.0, None);
+        draw_text(&mut pm, &ctx.fonts, &mut ctx.glyph_cache, 2, FS_MODAL * s, mx + 24.0 * s, my + 38.0 * s, "Turn on Remote Power?", DANGER_TEXT, 0.0, None);
         draw_wrapped(
             &mut pm,
             &ctx.fonts,
@@ -3178,9 +3298,9 @@ fn render_dashboard(ctx: &mut UiCtx) -> Option<Pixmap> {
         let bh = 38.0 * s;
         let by = my + mh - 56.0 * s;
         let (h_c, p_c) = get_hit_anim(ctx, HitId::PowerCancel);
-        draw_button(&mut pm, &mut ctx.hits, &ctx.fonts, &mut ctx.glyph_cache, h_c, p_c, HitId::PowerCancel, mx + 24.0 * s, by, bw, bh, 10.0 * s, "Cancel", 12.5 * s, SECONDARY, SECONDARY_HOVER, SECONDARY_PRESS, TEXT_PRIMARY, Some(SECONDARY_BORDER), true);
+        draw_button(&mut pm, &mut ctx.hits, &ctx.fonts, &mut ctx.glyph_cache, h_c, p_c, HitId::PowerCancel, mx + 24.0 * s, by, bw, bh, 10.0 * s, "Cancel", FS_BODY * s, SECONDARY, SECONDARY_HOVER, SECONDARY_PRESS, TEXT_PRIMARY, Some(SECONDARY_BORDER), true);
         let (h_on, p_on) = get_hit_anim(ctx, HitId::PowerTurnOn);
-        draw_button(&mut pm, &mut ctx.hits, &ctx.fonts, &mut ctx.glyph_cache, h_on, p_on, HitId::PowerTurnOn, mx + 24.0 * s + bw + 10.0 * s, by, bw, bh, 10.0 * s, "Turn on", 12.5 * s, DANGER_SOLID, DANGER_SOLID_HOVER, DANGER_SOLID_PRESS, TEXT_PRIMARY, Some(DANGER_SOLID), true);
+        draw_button(&mut pm, &mut ctx.hits, &ctx.fonts, &mut ctx.glyph_cache, h_on, p_on, HitId::PowerTurnOn, mx + 24.0 * s + bw + FS_CAPTION * s, by, bw, bh, 10.0 * s, "Turn on", FS_BODY * s, DANGER_SOLID, DANGER_SOLID_HOVER, DANGER_SOLID_PRESS, TEXT_PRIMARY, Some(DANGER_SOLID), true);
     }
 
     // --- First-run / reusable "Connect an AI agent" Setup Modal ---
@@ -3199,8 +3319,8 @@ fn render_dashboard(ctx: &mut UiCtx) -> Option<Pixmap> {
         let pad = 22.0 * s;
         let hdr_h = 68.0 * s;
         let ftr_h = 56.0 * s;
-        draw_text(&mut pm, &ctx.fonts, &mut ctx.glyph_cache, 0, 19.0 * s, mx + pad, my + 31.0 * s, "Connect an AI agent", TEXT_PRIMARY, 0.0, None);
-        draw_text(&mut pm, &ctx.fonts, &mut ctx.glyph_cache, 1, 11.5 * s, mx + pad, my + 52.0 * s, "Three quick steps to get set up", TEXT_MUTED, 0.0, None);
+        draw_text(&mut pm, &ctx.fonts, &mut ctx.glyph_cache, 0, FS_MODAL * s, mx + pad, my + 31.0 * s, "Connect an AI agent", TEXT_PRIMARY, 0.0, None);
+        draw_text(&mut pm, &ctx.fonts, &mut ctx.glyph_cache, 1, FS_CAPTION * s, mx + pad, my + 52.0 * s, "Three quick steps to get set up", TEXT_MUTED, 0.0, None);
 
         // Close X button
         let cx_sz = 28.0 * s;
@@ -3212,7 +3332,7 @@ fn render_dashboard(ctx: &mut UiCtx) -> Option<Pixmap> {
             fill_rrect(&mut pm, cx_x, cx_y, cx_sz, cx_sz, 8.0 * s, x_bg);
         }
         let x_col = lerp_col(TEXT_MUTED, TEXT_PRIMARY, (h_sx + p_sx * 0.2).clamp(0.0, 1.0));
-        draw_text_centered(&mut pm, &ctx.fonts, &mut ctx.glyph_cache, 2, 16.0 * s, cx_x, cx_y - 1.0 * s, cx_sz, cx_sz, "\u{00D7}", x_col);
+        draw_text_centered(&mut pm, &ctx.fonts, &mut ctx.glyph_cache, 2, FS_MODAL * s, cx_x, cx_y - 1.0 * s, cx_sz, cx_sz, "\u{00D7}", x_col);
         ctx.hits.push(HitRect { id: HitId::SetupModalClose, x: cx_x, y: cx_y, w: cx_sz, h: cx_sz });
 
         fill_rect(&mut pm, mx + 1.0, my + hdr_h, mw - 2.0, 1.0, CARD_BORDER);
@@ -3242,14 +3362,14 @@ fn render_dashboard(ctx: &mut UiCtx) -> Option<Pixmap> {
             let bx = rx + 14.0 * s;
             let by = sy + (row_h - b_sz) * 0.5;
             fill_rrect(&mut pm, bx, by, b_sz, b_sz, b_sz * 0.5, NAV_SELECTED_BG);
-            draw_text_centered(&mut pm, &ctx.fonts, &mut ctx.glyph_cache, 2, 12.5 * s, bx, by, b_sz, b_sz, num, MINT);
+            draw_text_centered(&mut pm, &ctx.fonts, &mut ctx.glyph_cache, 2, FS_BODY * s, bx, by, b_sz, b_sz, num, MINT);
 
             let tx = bx + b_sz + 12.0 * s;
             let max_tw = (rx + rw - (bw + 22.0 * s) - tx).max(120.0 * s);
-            draw_text(&mut pm, &ctx.fonts, &mut ctx.glyph_cache, 2, 13.0 * s, tx, sy + 27.0 * s, title, TEXT_PRIMARY, 0.0, None);
-            let d_lines = wrap_lines(&ctx.fonts, &mut ctx.glyph_cache, 1, 11.2 * s, max_tw, desc);
+            draw_text(&mut pm, &ctx.fonts, &mut ctx.glyph_cache, 2, FS_HEAD * s, tx, sy + 27.0 * s, title, TEXT_PRIMARY, 0.0, None);
+            let d_lines = wrap_lines(&ctx.fonts, &mut ctx.glyph_cache, 1, FS_CAPTION * s, max_tw, desc);
             for (li, ln) in d_lines.iter().take(2).enumerate() {
-                draw_text(&mut pm, &ctx.fonts, &mut ctx.glyph_cache, 1, 11.2 * s, tx, sy + 44.0 * s + li as f32 * 14.5 * s, ln, TEXT_MUTED, 0.0, None);
+                draw_text(&mut pm, &ctx.fonts, &mut ctx.glyph_cache, 1, FS_CAPTION * s, tx, sy + 44.0 * s + li as f32 * 14.5 * s, ln, TEXT_MUTED, 0.0, None);
             }
 
             let bh = 32.0 * s;
@@ -3259,11 +3379,11 @@ fn render_dashboard(ctx: &mut UiCtx) -> Option<Pixmap> {
             if show_check_tint {
                 fill_rrect(&mut pm, btn_x, btn_y, bw, bh, 9.0 * s, NAV_SELECTED_BG);
                 stroke_rrect(&mut pm, btn_x, btn_y, bw, bh, 9.0 * s, 1.0, lerp_col(CARD_BORDER, MINT, 0.55));
-                let lw = measure_text(&ctx.fonts, &mut ctx.glyph_cache, 2, 11.5 * s, blbl, 0.0);
+                let lw = measure_text(&ctx.fonts, &mut ctx.glyph_cache, 2, FS_CAPTION * s, blbl, 0.0);
                 let ic_w = 14.0 * s;
                 let gx = btn_x + (bw - (ic_w + lw)) * 0.5;
                 draw_checkmark(&mut pm, gx + 5.0 * s, btn_y + bh * 0.5, 10.0 * s, MINT, 1.7 * s);
-                draw_text(&mut pm, &ctx.fonts, &mut ctx.glyph_cache, 2, 11.5 * s, gx + ic_w, btn_y + bh * 0.5 + 4.0 * s, blbl, MINT, 0.0, None);
+                draw_text(&mut pm, &ctx.fonts, &mut ctx.glyph_cache, 2, FS_CAPTION * s, gx + ic_w, btn_y + bh * 0.5 + 4.0 * s, blbl, MINT, 0.0, None);
                 if !is_connect {
                     ctx.hits.push(HitRect { id: bid, x: btn_x, y: btn_y, w: bw, h: bh });
                 }
@@ -3273,7 +3393,7 @@ fn render_dashboard(ctx: &mut UiCtx) -> Option<Pixmap> {
                 } else {
                     (SECONDARY, SECONDARY_HOVER, SECONDARY_PRESS, TEXT_PRIMARY, Some(SECONDARY_BORDER))
                 };
-                draw_button(&mut pm, &mut ctx.hits, &ctx.fonts, &mut ctx.glyph_cache, hb, pb, bid, btn_x, btn_y, bw, bh, 9.0 * s, blbl, 11.5 * s, bg, bgh, bgp, fg, bdr, true);
+                draw_button(&mut pm, &mut ctx.hits, &ctx.fonts, &mut ctx.glyph_cache, hb, pb, bid, btn_x, btn_y, bw, bh, 9.0 * s, blbl, FS_CAPTION * s, bg, bgh, bgp, fg, bdr, true);
             }
             sy += row_h + row_gap;
         }
@@ -3281,14 +3401,14 @@ fn render_dashboard(ctx: &mut UiCtx) -> Option<Pixmap> {
         // Footer divider + hint + Got it button
         let ftr_y = my + mh - ftr_h;
         fill_rect(&mut pm, mx + 1.0, ftr_y, mw - 2.0, 1.0, CARD_BORDER);
-        draw_text(&mut pm, &ctx.fonts, &mut ctx.glyph_cache, 1, 11.0 * s, mx + pad, ftr_y + ftr_h * 0.5 + 4.0 * s, "Reopen anytime from Setup guide", TEXT_MUTED, 0.0, None);
+        draw_text(&mut pm, &ctx.fonts, &mut ctx.glyph_cache, 1, FS_CAPTION * s, mx + pad, ftr_y + ftr_h * 0.5 + 4.0 * s, "Reopen anytime from Setup guide", TEXT_MUTED, 0.0, None);
 
         let gb_w = 104.0 * s;
         let gb_h = 34.0 * s;
         let gb_x = mx + mw - pad - gb_w;
         let gb_y = ftr_y + (ftr_h - gb_h) * 0.5;
         let (h_gb, p_gb) = get_hit_anim(ctx, HitId::SetupModalClose);
-        draw_button(&mut pm, &mut ctx.hits, &ctx.fonts, &mut ctx.glyph_cache, h_gb, p_gb, HitId::SetupModalClose, gb_x, gb_y, gb_w, gb_h, 10.0 * s, "Got it", 12.5 * s, MINT, MINT_HOVER, MINT_PRESS, MINT_INK, None, true);
+        draw_button(&mut pm, &mut ctx.hits, &ctx.fonts, &mut ctx.glyph_cache, h_gb, p_gb, HitId::SetupModalClose, gb_x, gb_y, gb_w, gb_h, 10.0 * s, "Got it", FS_BODY * s, MINT, MINT_HOVER, MINT_PRESS, MINT_INK, None, true);
     }
 
     // --- In-app What's New Modal (fits cleanly inside 760x534, scrollable) ---
@@ -3312,7 +3432,7 @@ fn render_dashboard(ctx: &mut UiCtx) -> Option<Pixmap> {
         let hdr_h = 68.0 * s;
         let ftr_h = 54.0 * s;
         let pad = 22.0 * s;
-        draw_text(&mut pm, &ctx.fonts, &mut ctx.glyph_cache, 0, 19.0 * s, mx + pad, my + 31.0 * s, "What's new", TEXT_PRIMARY, 0.0, None);
+        draw_text(&mut pm, &ctx.fonts, &mut ctx.glyph_cache, 0, FS_MODAL * s, mx + pad, my + 31.0 * s, "What's new", TEXT_PRIMARY, 0.0, None);
 
         // Subtitle: version + date (or bundled changelog notice)
         let sub_txt = match &wn_state {
@@ -3328,7 +3448,7 @@ fn render_dashboard(ctx: &mut UiCtx) -> Option<Pixmap> {
             WhatsNewState::Loading => "Fetching release notes...".to_string(),
             WhatsNewState::Idle => format!("Version {}", VERSION),
         };
-        draw_text(&mut pm, &ctx.fonts, &mut ctx.glyph_cache, 1, 11.5 * s, mx + pad, my + 52.0 * s, &sub_txt, TEXT_MUTED, 0.0, None);
+        draw_text(&mut pm, &ctx.fonts, &mut ctx.glyph_cache, 1, FS_CAPTION * s, mx + pad, my + 52.0 * s, &sub_txt, TEXT_MUTED, 0.0, None);
 
         // Header close X button
         let cx_sz = 28.0 * s;
@@ -3340,7 +3460,7 @@ fn render_dashboard(ctx: &mut UiCtx) -> Option<Pixmap> {
             fill_rrect(&mut pm, cx_x, cx_y, cx_sz, cx_sz, 8.0 * s, x_bg);
         }
         let x_col = lerp_col(TEXT_MUTED, TEXT_PRIMARY, (h_wx + p_wx * 0.2).clamp(0.0, 1.0));
-        draw_text_centered(&mut pm, &ctx.fonts, &mut ctx.glyph_cache, 2, 16.0 * s, cx_x, cx_y - 1.0 * s, cx_sz, cx_sz, "\u{00D7}", x_col);
+        draw_text_centered(&mut pm, &ctx.fonts, &mut ctx.glyph_cache, 2, FS_MODAL * s, cx_x, cx_y - 1.0 * s, cx_sz, cx_sz, "\u{00D7}", x_col);
         ctx.hits.push(HitRect { id: HitId::WhatsNewClose, x: cx_x, y: cx_y, w: cx_sz, h: cx_sz });
 
         // Header divider
@@ -3357,7 +3477,7 @@ fn render_dashboard(ctx: &mut UiCtx) -> Option<Pixmap> {
             WhatsNewState::Loading => {
                 ctx.whats_new_max_scroll = 0.0;
                 ctx.whats_new_scroll = 0.0;
-                draw_text_centered(&mut pm, &ctx.fonts, &mut ctx.glyph_cache, 1, 12.5 * s, mx, body_y, mw, body_h, "Loading release notes...", TEXT_MUTED);
+                draw_text_centered(&mut pm, &ctx.fonts, &mut ctx.glyph_cache, 1, FS_BODY * s, mx, body_y, mw, body_h, "Loading release notes...", TEXT_MUTED);
             }
             WhatsNewState::Ready(notes) => {
                 // Pre-wrap all bullets to measure exact scrollable height
@@ -3379,7 +3499,7 @@ fn render_dashboard(ctx: &mut UiCtx) -> Option<Pixmap> {
                     total_h += 24.0 * s; // category heading height
                     let mut cat_lines = Vec::with_capacity(cat.items.len());
                     for item in &cat.items {
-                        let ls = wrap_lines(&ctx.fonts, &mut ctx.glyph_cache, 1, 12.0 * s, wrap_w, item);
+                        let ls = wrap_lines(&ctx.fonts, &mut ctx.glyph_cache, 1, FS_BODY * s, wrap_w, item);
                         total_h += ls.len() as f32 * line_h + bullet_gap;
                         cat_lines.push(ls);
                     }
@@ -3397,7 +3517,7 @@ fn render_dashboard(ctx: &mut UiCtx) -> Option<Pixmap> {
                     }
                     // Category heading (bold + mint accent with count in brackets)
                     if cy + 20.0 * s >= body_y && cy - 20.0 * s <= body_y + body_h {
-                        draw_text(&mut pm, &ctx.fonts, &mut ctx.glyph_cache, 2, 13.0 * s, mx + pad, cy + 13.0 * s, heading, MINT, 0.0, body_clip);
+                        draw_text(&mut pm, &ctx.fonts, &mut ctx.glyph_cache, 2, FS_HEAD * s, mx + pad, cy + 13.0 * s, heading, MINT, 0.0, body_clip);
                     }
                     cy += 24.0 * s;
 
@@ -3408,7 +3528,7 @@ fn render_dashboard(ctx: &mut UiCtx) -> Option<Pixmap> {
                         }
                         for ln in lines {
                             if cy + line_h >= body_y && cy - 4.0 * s <= body_y + body_h {
-                                draw_text(&mut pm, &ctx.fonts, &mut ctx.glyph_cache, 1, 12.0 * s, text_x, cy + 12.0 * s, ln, TEXT_PRIMARY, 0.0, body_clip);
+                                draw_text(&mut pm, &ctx.fonts, &mut ctx.glyph_cache, 1, FS_BODY * s, text_x, cy + 12.0 * s, ln, TEXT_PRIMARY, 0.0, body_clip);
                             }
                             cy += line_h;
                         }
@@ -3446,13 +3566,13 @@ fn render_dashboard(ctx: &mut UiCtx) -> Option<Pixmap> {
 
         // Subtle "Open on GitHub" link on left
         let gh_lbl = "Open on GitHub";
-        let gh_w = measure_text(&ctx.fonts, &mut ctx.glyph_cache, 1, 11.5 * s, gh_lbl, 0.0) + 12.0 * s;
+        let gh_w = measure_text(&ctx.fonts, &mut ctx.glyph_cache, 1, FS_CAPTION * s, gh_lbl, 0.0) + FS_BODY * s;
         let gh_h = 30.0 * s;
         let gh_x = mx + pad - 6.0 * s;
         let gh_y = ftr_y + (ftr_h - gh_h) * 0.5;
         let (h_gh, _p_gh) = get_hit_anim(ctx, HitId::WhatsNewOpenGitHub);
         let gh_col = lerp_col(TEXT_MUTED, MINT, h_gh);
-        draw_text_centered(&mut pm, &ctx.fonts, &mut ctx.glyph_cache, 1, 11.5 * s, gh_x, gh_y, gh_w, gh_h, gh_lbl, gh_col);
+        draw_text_centered(&mut pm, &ctx.fonts, &mut ctx.glyph_cache, 1, FS_CAPTION * s, gh_x, gh_y, gh_w, gh_h, gh_lbl, gh_col);
         ctx.hits.push(HitRect { id: HitId::WhatsNewOpenGitHub, x: gh_x, y: gh_y, w: gh_w, h: gh_h });
 
         // Close button on right
@@ -3461,7 +3581,23 @@ fn render_dashboard(ctx: &mut UiCtx) -> Option<Pixmap> {
         let cb_x = mx + mw - pad - cb_w;
         let cb_y = ftr_y + (ftr_h - cb_h) * 0.5;
         let (h_wc, p_wc) = get_hit_anim(ctx, HitId::WhatsNewClose);
-        draw_button(&mut pm, &mut ctx.hits, &ctx.fonts, &mut ctx.glyph_cache, h_wc, p_wc, HitId::WhatsNewClose, cb_x, cb_y, cb_w, cb_h, 10.0 * s, "Close", 12.0 * s, SECONDARY, SECONDARY_HOVER, SECONDARY_PRESS, TEXT_PRIMARY, Some(SECONDARY_BORDER), true);
+        draw_button(&mut pm, &mut ctx.hits, &ctx.fonts, &mut ctx.glyph_cache, h_wc, p_wc, HitId::WhatsNewClose, cb_x, cb_y, cb_w, cb_h, 10.0 * s, "Close", FS_BODY * s, SECONDARY, SECONDARY_HOVER, SECONDARY_PRESS, TEXT_PRIMARY, Some(SECONDARY_BORDER), true);
+    }
+
+    // Subtle mint keyboard focus ring (Tab / Shift+Tab navigation)
+    if let Some(fid) = ctx.focus_id {
+        if let Some(hr) = ctx.hits.iter().rev().find(|h| h.id == fid) {
+            stroke_rrect(
+                &mut pm,
+                hr.x - 1.5 * s,
+                hr.y - 1.5 * s,
+                hr.w + 3.0 * s,
+                hr.h + 3.0 * s,
+                10.0 * s,
+                1.5,
+                (126, 226, 184, 165),
+            );
+        }
     }
 
     Some(pm)
@@ -3551,16 +3687,19 @@ fn handle_click(hwnd: HWND, ctx: &mut UiCtx, id: HitId) {
             ctx.active_page = Page::General;
             ctx.page_scroll = 0.0;
             ctx.toast = None;
+            ctx.focus_id = None;
         }
         HitId::NavPermissions => {
             ctx.active_page = Page::Permissions;
             ctx.page_scroll = 0.0;
             ctx.toast = None;
+            ctx.focus_id = None;
         }
         HitId::NavAbout => {
             ctx.active_page = Page::About;
             ctx.page_scroll = 0.0;
             ctx.toast = None;
+            ctx.focus_id = None;
         }
         HitId::StartStopBridge => {
             if ctx.state.server_running.load(Ordering::SeqCst) {
@@ -3710,6 +3849,28 @@ fn handle_click(hwnd: HWND, ctx: &mut UiCtx, id: HitId) {
             update_tray_tooltip(hwnd, ctx);
             show_toast(hwnd, ctx, "All permissions turned off");
         }
+        HitId::LogCopy => {
+            let text = ctx
+                .state
+                .logs
+                .lock()
+                .unwrap()
+                .iter()
+                .rev()
+                .cloned()
+                .collect::<Vec<_>>()
+                .join("\n");
+            if !text.is_empty() {
+                clipboard_set_text(&text);
+                show_toast(hwnd, ctx, "Activity log copied");
+            }
+        }
+        HitId::LogClear => {
+            ctx.state.logs.lock().unwrap().clear();
+            ctx.log_scroll = 0.0;
+            ctx.log_max_scroll = 0.0;
+            show_toast(hwnd, ctx, "Activity log cleared");
+        }
         HitId::ModeStealth => {
             let mut cfg = ctx.state.cfg.lock().unwrap();
             if cfg.visible_mode {
@@ -3718,8 +3879,9 @@ fn handle_click(hwnd: HWND, ctx: &mut UiCtx, id: HitId) {
                 drop(cfg);
                 *ctx.state.current_action.lock().unwrap() = None;
                 crate::console_view::hide_now();
-                ctx.state.log("Mode -> Stealth (works in background).");
+                ctx.state.log("Switched to Stealth mode");
                 ctx.state.notify_pill();
+                update_tray_tooltip(hwnd, ctx);
                 show_toast(hwnd, ctx, "Switched to Stealth (live)");
             }
         }
@@ -3729,8 +3891,9 @@ fn handle_click(hwnd: HWND, ctx: &mut UiCtx, id: HitId) {
                 cfg.visible_mode = true;
                 save_config(&cfg);
                 drop(cfg);
-                ctx.state.log("Mode -> Visible (shows every action).");
+                ctx.state.log("Switched to Visible mode");
                 ctx.state.notify_pill();
+                update_tray_tooltip(hwnd, ctx);
                 show_toast(hwnd, ctx, "Switched to Visible (live)");
             }
         }
@@ -3748,11 +3911,15 @@ fn handle_click(hwnd: HWND, ctx: &mut UiCtx, id: HitId) {
                 save_config(&cfg);
             }
             let res = ensure_windows_autostart(next);
-            ctx.state.log(format!(
-                "Start with Windows -> {} ({})",
-                if next { "ON" } else { "OFF" },
-                if res.is_ok() { "ok" } else { "err" }
-            ));
+            ctx.state.log(if res.is_ok() {
+                if next {
+                    "Start with Windows turned on"
+                } else {
+                    "Start with Windows turned off"
+                }
+            } else {
+                "Start with Windows could not be changed"
+            });
         }
         HitId::ToggleLog => {
             ctx.log_expanded = !ctx.log_expanded;
@@ -3859,7 +4026,7 @@ fn quit_completely(hwnd: HWND, ctx: &mut UiCtx, source: &str) {
     stop_server(&ctx.state);
     ctx.state.delete_legacy_activity_logs();
     ctx.state
-        .log(format!("EXIT ({}): shutting down completely.", source));
+        .log(format!("App closed ({})", source));
     remove_tray_icon(hwnd, ctx);
     unsafe {
         let bh = *ctx.state.border_hwnd.lock().unwrap();
@@ -3908,14 +4075,16 @@ fn update_tray_tooltip(hwnd: HWND, ctx: &UiCtx) {
         return;
     }
     let running = ctx.state.server_running.load(Ordering::SeqCst);
+    let paused = ctx.state.sharing_paused.load(Ordering::SeqCst);
+    let vis = ctx.state.is_visible_mode();
     let status = if !running {
         "Disconnected"
-    } else if ctx.state.sharing_paused.load(Ordering::SeqCst) {
-        "Connected (Paused)"
-    } else if ctx.state.perm("screen_sharing") {
-        "Connected — Sharing ON"
+    } else if paused {
+        "Paused"
+    } else if vis {
+        "Connected \u{00B7} Visible"
     } else {
-        "Connected"
+        "Connected \u{00B7} Stealth"
     };
     let mut nid: NOTIFYICONDATAW = unsafe { std::mem::zeroed() };
     nid.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
@@ -3929,7 +4098,7 @@ fn update_tray_tooltip(hwnd: HWND, ctx: &UiCtx) {
     } else {
         ctx.icon_small
     };
-    let tip = wide(&format!("{} — {}", APP_NAME, status));
+    let tip = wide(&format!("{} \u{2014} {}", APP_NAME, status));
     let n = tip.len().min(nid.szTip.len());
     nid.szTip[..n].copy_from_slice(&tip[..n]);
     unsafe {
@@ -3957,16 +4126,37 @@ fn show_tray_menu(hwnd: HWND, ctx: &mut UiCtx) {
         if menu.is_null() {
             return;
         }
-        let open_txt = wide("Open Dashboard");
+        let running = ctx.state.server_running.load(Ordering::SeqCst);
         let paused = ctx.state.sharing_paused.load(Ordering::SeqCst);
+        let vis = ctx.state.is_visible_mode();
+        let status_hdr = if !running {
+            format!("{} \u{00B7} Disconnected", APP_NAME)
+        } else if paused {
+            format!("{} \u{00B7} Paused", APP_NAME)
+        } else if vis {
+            format!("{} \u{00B7} Connected (Visible)", APP_NAME)
+        } else {
+            format!("{} \u{00B7} Connected (Stealth)", APP_NAME)
+        };
+        let hdr_txt = wide(&status_hdr);
+        let open_txt = wide("Open Dashboard");
         let pause_txt = wide(if paused {
             "Resume Agent"
         } else {
             "Pause Agent"
         });
+        let mode_txt = wide(if vis {
+            "Switch to Stealth"
+        } else {
+            "Switch to Visible"
+        });
         let quit_txt = wide("Quit Completely");
+
+        AppendMenuW(menu, MF_STRING | 0x0001 /* MF_GRAYED */, IDM_STATUS, hdr_txt.as_ptr());
+        AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
         AppendMenuW(menu, MF_STRING, IDM_OPEN, open_txt.as_ptr());
         AppendMenuW(menu, MF_STRING, IDM_PAUSE, pause_txt.as_ptr());
+        AppendMenuW(menu, MF_STRING, IDM_MODE, mode_txt.as_ptr());
         AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
         AppendMenuW(menu, MF_STRING, IDM_QUIT, quit_txt.as_ptr());
 
@@ -3992,10 +4182,30 @@ fn show_tray_menu(hwnd: HWND, ctx: &mut UiCtx) {
             }
             IDM_PAUSE => {
                 let p = ctx.state.sharing_paused.load(Ordering::SeqCst);
-                ctx.state.set_sharing_paused(!p, "tray menu");
+                ctx.state.set_sharing_paused(!p, "tray");
                 update_tray_tooltip(hwnd, ctx);
             }
-            IDM_QUIT => quit_completely(hwnd, ctx, "tray menu"),
+            IDM_MODE => {
+                let next_vis = {
+                    let mut cfg = ctx.state.cfg.lock().unwrap();
+                    cfg.visible_mode = !cfg.visible_mode;
+                    save_config(&cfg);
+                    cfg.visible_mode
+                };
+                if !next_vis {
+                    *ctx.state.current_action.lock().unwrap() = None;
+                    crate::console_view::hide_now();
+                }
+                ctx.state.log(if next_vis {
+                    "Switched to Visible mode"
+                } else {
+                    "Switched to Stealth mode"
+                });
+                ctx.state.notify_pill();
+                update_tray_tooltip(hwnd, ctx);
+                InvalidateRect(hwnd, std::ptr::null(), 0);
+            }
+            IDM_QUIT => quit_completely(hwnd, ctx, "tray"),
             _ => {}
         }
     }
@@ -4356,22 +4566,74 @@ unsafe extern "system" fn wndproc(
             0
         }
         WM_KEYDOWN => {
-            if wparam == 0x1B {
-                if let Some(m) = UI_STATE.get() {
-                    if let Ok(mut g) = m.lock() {
-                        if let Some(ctx) = g.as_mut() {
-                            if ctx.power_modal_open {
-                                ctx.power_modal_open = false;
-                                InvalidateRect(hwnd, std::ptr::null(), 0);
-                            } else if ctx.setup_modal_open {
-                                ctx.setup_modal_open = false;
-                                ctx.state.mark_setup_seen();
-                                InvalidateRect(hwnd, std::ptr::null(), 0);
-                            } else if ctx.whats_new_modal_open {
-                                ctx.whats_new_modal_open = false;
-                                ctx.dragging_whats_new_scroll = false;
-                                InvalidateRect(hwnd, std::ptr::null(), 0);
+            if let Some(m) = UI_STATE.get() {
+                if let Ok(mut g) = m.lock() {
+                    if let Some(ctx) = g.as_mut() {
+                        match wparam {
+                            0x1B /* Escape */ => {
+                                // Remote Power Escape ALWAYS cancels, never confirms.
+                                if ctx.power_modal_open {
+                                    ctx.power_modal_open = false;
+                                    ctx.focus_id = None;
+                                    InvalidateRect(hwnd, std::ptr::null(), 0);
+                                } else if ctx.setup_modal_open {
+                                    ctx.setup_modal_open = false;
+                                    ctx.focus_id = None;
+                                    ctx.state.mark_setup_seen();
+                                    InvalidateRect(hwnd, std::ptr::null(), 0);
+                                } else if ctx.whats_new_modal_open {
+                                    ctx.whats_new_modal_open = false;
+                                    ctx.focus_id = None;
+                                    ctx.dragging_whats_new_scroll = false;
+                                    InvalidateRect(hwnd, std::ptr::null(), 0);
+                                } else if ctx.focus_id.is_some() {
+                                    ctx.focus_id = None;
+                                    InvalidateRect(hwnd, std::ptr::null(), 0);
+                                }
                             }
+                            0x09 /* Tab */ => {
+                                extern "system" {
+                                    fn GetKeyState(vk: i32) -> i16;
+                                }
+                                let shift = (GetKeyState(0x10) as u16 & 0x8000) != 0;
+                                let mut ids: Vec<HitId> = Vec::new();
+                                for h in &ctx.hits {
+                                    if matches!(
+                                        h.id,
+                                        HitId::SetupModalBody
+                                            | HitId::WhatsNewBody
+                                            | HitId::WhatsNewBackdrop
+                                            | HitId::LogScrollbar
+                                            | HitId::PageScrollbar
+                                            | HitId::WhatsNewScrollbar
+                                            | HitId::WinMin
+                                            | HitId::WinMax
+                                            | HitId::WinClose
+                                    ) {
+                                        continue;
+                                    }
+                                    if !ids.contains(&h.id) {
+                                        ids.push(h.id);
+                                    }
+                                }
+                                if !ids.is_empty() {
+                                    let next_idx = match ctx.focus_id.and_then(|f| ids.iter().position(|x| *x == f)) {
+                                        Some(i) if shift => (i + ids.len() - 1) % ids.len(),
+                                        Some(i) => (i + 1) % ids.len(),
+                                        None if shift => ids.len() - 1,
+                                        None => 0,
+                                    };
+                                    ctx.focus_id = Some(ids[next_idx]);
+                                    InvalidateRect(hwnd, std::ptr::null(), 0);
+                                }
+                            }
+                            0x0D /* Enter */ | 0x20 /* Space */ => {
+                                if let Some(fid) = ctx.focus_id {
+                                    handle_click(hwnd, ctx, fid);
+                                    InvalidateRect(hwnd, std::ptr::null(), 0);
+                                }
+                            }
+                            _ => {}
                         }
                     }
                 }
@@ -4437,6 +4699,7 @@ unsafe extern "system" fn wndproc(
             if let Some(m) = UI_STATE.get() {
                 if let Ok(mut g) = m.lock() {
                     if let Some(ctx) = g.as_mut() {
+                        ctx.focus_id = None;
                         let h = find_hit(&ctx.hits, x, y);
                         if h == Some(HitId::WhatsNewScrollbar) {
                             ctx.dragging_whats_new_scroll = true;
@@ -4749,6 +5012,7 @@ pub fn create_dashboard_window(state: Arc<AppState>) -> HWND {
         hovered: None,
         hover_since: None,
         pressed: None,
+        focus_id: None,
         scale: 1.0,
         win_w: init_w,
         win_h: init_h,

@@ -43,7 +43,7 @@ fn check_auth(state: &AppState, req: &Request, ip: &str) -> AuthResult {
         drop(lim);
         if just_blocked {
             state.log(format!(
-                "Auth rate limit: {} blocked for 60s after 10 failed attempts.",
+                "Too many wrong codes from {} — blocked for 60s",
                 ip
             ));
         }
@@ -134,7 +134,7 @@ fn handle_request(state: Arc<AppState>, mut req: Request) {
         match check_auth(&state, &req, &ip) {
             AuthResult::Ok => {}
             AuthResult::Unauthorized => {
-                state.log(format!("Rejected call: bad pairing code from {}", ip));
+                state.log(format!("Rejected wrong pairing code from {}", ip));
                 return respond_json(
                     req,
                     401,
@@ -184,15 +184,15 @@ fn handle_request(state: Arc<AppState>, mut req: Request) {
                 respond_json(req, 200, json!({ "tool": name, "result": result }))
             }
             Err(ToolError::Permission(msg)) => {
-                state.log(format!("{} denied", name));
+                state.log(format!("{} blocked (permission off)", name));
                 respond_json(req, 403, json!({ "error": msg }))
             }
             Err(ToolError::BadRequest(msg)) => {
-                state.log(format!("{} error", name));
+                state.log(format!("{} failed", name));
                 respond_json(req, 500, json!({ "error": msg }))
             }
             Err(ToolError::Internal(msg)) => {
-                state.log(format!("{} error", name));
+                state.log(format!("{} failed", name));
                 respond_json(req, 500, json!({ "error": msg }))
             }
         }
@@ -208,7 +208,6 @@ struct MjpegReader {
     pending: Vec<u8>,
     pos: usize,
     sent: u64,
-    ip: String,
     finished: bool,
 }
 
@@ -279,21 +278,20 @@ impl Read for MjpegReader {
 impl Drop for MjpegReader {
     fn drop(&mut self) {
         self.state.log(format!(
-            "Stream client disconnected: {} ({} frames sent).",
-            self.ip, self.sent
+            "Screen viewer disconnected ({} frames sent)",
+            self.sent
         ));
     }
 }
 
 fn stream_mjpeg(state: Arc<AppState>, req: Request, ip: String) {
-    state.log(format!("Stream client connected: {}", ip));
+    state.log(format!("Screen viewer connected ({})", ip));
     let reader = MjpegReader {
         state,
         last_seq: 0,
         pending: Vec::new(),
         pos: 0,
         sent: 0,
-        ip,
         finished: false,
     };
     let h1 = Header::from_bytes(
@@ -315,7 +313,7 @@ pub fn start_server(state: Arc<AppState>) -> Result<String, String> {
     let server = Arc::new(Server::http(&addr).map_err(|e| e.to_string())?);
     *state.server_handle.lock().unwrap() = Some(server.clone());
     state.server_running.store(true, Ordering::SeqCst);
-    state.log(format!("Bridge server started on port {}.", port));
+    state.log(format!("Connected — ready on port {}", port));
     state.notify_ui(crate::state::WM_APP_REFRESH);
 
     let st = state.clone();
@@ -344,7 +342,7 @@ pub fn stop_server(state: &AppState) {
             }
         }
         state.clear_frame();
-        state.log("Bridge server stopped.");
+        state.log("Disconnected");
         state.notify_ui(crate::state::WM_APP_REFRESH);
     }
 }
@@ -392,13 +390,7 @@ pub fn start_capture_thread(state: Arc<AppState>) {
                 was_active = true;
                 last_cfg = None;
                 last_gdi_hash = None;
-                let mw = state.frame_width.load(Ordering::Relaxed);
-                let q = state.frame_quality.load(Ordering::Relaxed);
-                let fps = state.frame_fps_target.load(Ordering::Relaxed);
-                state.log(format!(
-                    "Screen sharing LIVE ({}px, q{}, target {} fps, in-memory only).",
-                    mw, q, fps
-                ));
+                state.log("Screen sharing started (memory only)");
             }
             // Consume any wake signal raised by screen.frame() so we force a fresh capture immediately.
             let pending_wake = {
@@ -536,14 +528,14 @@ pub fn start_capture_thread(state: Arc<AppState>) {
                                         window_start = Instant::now();
                                     }
                                 }
-                                Err(e) => {
-                                    state.log(format!("Screen sharing encode error: {}", e));
+                                Err(_e) => {
+                                    state.log("Screen sharing encode failed");
                                     let _ = sleep_or_wake(&state, Duration::from_millis(500));
                                 }
                             }
                         }
-                        Err(e) => {
-                            state.log(format!("Screen sharing capture error: {}", e));
+                        Err(_e) => {
+                            state.log("Screen sharing capture failed");
                             let _ = sleep_or_wake(&state, Duration::from_millis(500));
                         }
                     }

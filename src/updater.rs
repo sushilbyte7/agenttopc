@@ -484,7 +484,7 @@ pub fn check_now_async(state: Arc<AppState>, silent: bool) {
             } else {
                 *state.update_status.lock().unwrap() = UpdateStatus::Error(e.clone());
             }
-            state.log(format!("Update check skipped: {}", e));
+            state.log(format!("Update check skipped — {}", e));
             state.notify_ui(WM_APP_REFRESH);
         }
     });
@@ -533,8 +533,8 @@ pub fn download_and_install_async(state: Arc<AppState>) {
 
     thread::spawn(move || {
         if !is_allowed_download_url(&info.download_url) {
-            let msg = "Update failed: untrusted download URL.".to_string();
-            state.log(format!("Update failed: {}", msg));
+            let msg = "Update blocked: untrusted download address".to_string();
+            state.log(msg.clone());
             *state.update_status.lock().unwrap() = UpdateStatus::Error(msg);
             state.notify_ui(WM_APP_REFRESH);
             return;
@@ -593,7 +593,7 @@ pub fn download_and_install_async(state: Arc<AppState>) {
 
         let fail = |msg: String| {
             let _ = fs::remove_file(&temp_path);
-            state.log(format!("Update failed: {}", msg));
+            state.log(format!("Update failed — {}", msg));
             *state.update_status.lock().unwrap() = UpdateStatus::Error(msg);
             state.notify_ui(WM_APP_REFRESH);
         };

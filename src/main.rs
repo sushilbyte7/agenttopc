@@ -42,10 +42,10 @@ fn spawn_killswitch_hotkey(state: Arc<AppState>) {
             VK_K,
         ) == 0
         {
-            state.log("Kill switch hotkey Ctrl+Alt+K could not be registered.");
+            state.log("Kill switch shortcut (Ctrl+Alt+K) could not be registered");
             return;
         }
-        state.log("Kill switch hotkey active: Ctrl+Alt+K closes the app completely.");
+        state.log("Kill switch active — Ctrl+Alt+K closes the app");
         let mut msg: MSG = std::mem::zeroed();
         while GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {
             if msg.message == WM_HOTKEY {
@@ -55,7 +55,7 @@ fn spawn_killswitch_hotkey(state: Arc<AppState>) {
                 state.set_perm("screen_sharing", false);
                 server::stop_server(&state);
                 state.delete_legacy_activity_logs();
-                state.log("KILL SWITCH (Ctrl+Alt+K): exiting completely.");
+                state.log("Kill switch (Ctrl+Alt+K) — closing app");
                 let hwnd = *state.ui_hwnd.lock().unwrap();
                 if hwnd != 0 {
                     windows_sys::Win32::UI::WindowsAndMessaging::DestroyWindow(hwnd as _);
@@ -108,14 +108,14 @@ fn main() {
     let state = AppState::new();
     console_view::set_app_state(state.clone());
     if let Some(warn) = state.config_warning.lock().unwrap().clone() {
-        state.log(format!("WARNING: {}", warn));
+        state.log(format!("Warning: {}", warn));
     }
     state.started_hidden.store(started_hidden, Ordering::SeqCst);
     // Migrate legacy autostart entry names; create AgentToPCAgent only if enabled.
     config::migrate_autostart(&state.cfg.lock().unwrap());
     state.delete_legacy_activity_logs();
     let _ = state.approved_folder();
-    state.log(format!("{} started.", APP_NAME));
+    state.log(format!("{} started", APP_NAME));
 
     // Cache local/Tailscale IPs immediately on startup (never spawn ipconfig in WM_PAINT)
     *state.cached_ips.lock().unwrap() = win32::local_ips();
@@ -162,7 +162,7 @@ fn main() {
     let _border = border::create_border_window(state.clone());
     let _pill = pill::create_pill_window(state.clone());
     let _dash = ui::create_dashboard_window(state.clone());
-    state.log("Dashboard window ready.");
+    state.log("Dashboard ready");
 
     // Win32 message loop
     unsafe {

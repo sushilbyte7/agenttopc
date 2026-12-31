@@ -298,7 +298,7 @@ impl AppState {
         crate::server::stop_server(self);
         self.clear_frame();
         self.log(format!(
-            "STOPPED ({}): server stopped, all permissions OFF (pairing code unchanged).",
+            "Stopped ({}) — permissions off, pairing code kept",
             source
         ));
         self.notify_border();
@@ -325,7 +325,7 @@ impl AppState {
         cfg.saved_preset = Some(preset);
         save_config(&cfg);
         drop(cfg);
-        self.log(format!("Saved permission preset ({} toggles).", count));
+        self.log(format!("Saved preset ({} on)", count));
         self.notify_ui(WM_APP_REFRESH);
         count
     }
@@ -363,7 +363,7 @@ impl AppState {
             self.sharing_paused.store(false, Ordering::SeqCst);
             self.clear_frame();
         }
-        self.log(format!("Applied permission preset ({} toggles).", count));
+        self.log(format!("Applied preset ({} on)", count));
         self.notify_border();
         self.notify_pill();
         self.notify_ui(WM_APP_REFRESH);
@@ -408,7 +408,7 @@ impl AppState {
         }
         self.sharing_paused.store(false, Ordering::SeqCst);
         self.clear_frame();
-        self.log("All permissions turned off (connection and pairing code kept).");
+        self.log("All permissions turned off — connection and pairing code kept");
         self.notify_border();
         self.notify_pill();
         self.notify_ui(WM_APP_REFRESH);
@@ -436,7 +436,7 @@ impl AppState {
         crate::server::stop_server(self);
         self.clear_frame();
         self.log(format!(
-            "EMERGENCY DISCONNECT ({}): server stopped, all permissions OFF, pairing code rotated.",
+            "Emergency disconnect ({}) — permissions off, pairing code changed",
             source
         ));
         self.notify_border();
@@ -493,10 +493,20 @@ impl AppState {
             cfg.permissions.set(name, value);
             save_config(&cfg);
         }
+        let friendly = match name {
+            "screen_sharing" => "Screen Sharing",
+            "screen_control" => "Screen Control",
+            "files" => "File Access",
+            "apps" => "App Launch",
+            "device" => "Device Info",
+            "shell" => "Shell Commands",
+            "power" => "Remote Power",
+            other => other,
+        };
         self.log(format!(
-            "Permission {} -> {}",
-            name,
-            if value { "ON" } else { "OFF" }
+            "{} turned {}",
+            friendly,
+            if value { "on" } else { "off" }
         ));
         if name == "screen_sharing" {
             if !value {
@@ -513,12 +523,9 @@ impl AppState {
         self.sharing_paused.store(paused, Ordering::SeqCst);
         if paused {
             self.clear_frame();
-            self.log(format!(
-                "PAUSED by user ({}). All agent actions return 403; permissions unchanged.",
-                source
-            ));
+            self.log(format!("Paused — all agent requests blocked ({})", source));
         } else {
-            self.log(format!("RESUMED by user ({}).", source));
+            self.log(format!("Resumed — agent requests allowed ({})", source));
         }
         self.notify_border();
         self.notify_pill();
@@ -550,7 +557,7 @@ impl AppState {
             cfg.pairing_code = code.clone();
             save_config(&cfg);
         }
-        self.log("Pairing code regenerated.");
+        self.log("Pairing code changed");
         self.notify_ui(WM_APP_REFRESH);
         code
     }

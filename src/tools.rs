@@ -352,7 +352,12 @@ fn has_shell_metachar(s: &str) -> bool {
     })
 }
 
-fn read_pipe_capped(mut pipe: impl Read, cap: usize, tee_console: bool) -> (Vec<u8>, usize) {
+fn read_pipe_capped(
+    mut pipe: impl Read,
+    cap: usize,
+    tee_console: bool,
+    is_err: bool,
+) -> (Vec<u8>, usize) {
     let mut kept = Vec::with_capacity(cap.min(64 * 1024));
     let mut total = 0usize;
     let mut buf = [0u8; 8192];
@@ -366,7 +371,11 @@ fn read_pipe_capped(mut pipe: impl Read, cap: usize, tee_console: bool) -> (Vec<
                     kept.extend_from_slice(&buf[..take]);
                 }
                 if tee_console {
-                    crate::console_view::append_output(&buf[..n]);
+                    if is_err {
+                        crate::console_view::append_stderr(&buf[..n]);
+                    } else {
+                        crate::console_view::append_output(&buf[..n]);
+                    }
                 }
             }
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
@@ -658,7 +667,7 @@ fn call_tool_impl(state: &Arc<AppState>, name: &str, args: &Value) -> Result<Val
                 .args(["/s", "/t", &delay.to_string(), "/c", &msg])
                 .output()
                 .map_err(|e| ToolError::Internal(e.to_string()))?;
-            state.log(format!("Remote shutdown scheduled in {}s (cancellable).", delay));
+            state.log(format!("Shutdown scheduled in {}s (can cancel)", delay));
             Ok(json!({
                 "scheduled": true,
                 "delaySeconds": delay,
@@ -673,7 +682,11 @@ fn call_tool_impl(state: &Arc<AppState>, name: &str, args: &Value) -> Result<Val
                 .output()
                 .map_err(|e| ToolError::Internal(e.to_string()))?;
             let rc = out.status.code().unwrap_or(-1);
-            state.log(format!("Remote shutdown cancel requested (rc={}).", rc));
+            state.log(if rc == 0 {
+                "Shutdown cancelled".to_string()
+            } else {
+                "Shutdown cancel requested".to_string()
+            });
             Ok(json!({
                 "cancelled": rc == 0,
                 "note": "rc!=0 usually means no shutdown was pending"
@@ -769,7 +782,7 @@ fn call_tool_impl(state: &Arc<AppState>, name: &str, args: &Value) -> Result<Val
             ensure_allowed(state, "files")?;
             fs::write(&target, data).map_err(|e| ToolError::Internal(e.to_string()))?;
             let display = clean_display_path(&target);
-            state.log(format!("files.write: {} ({} bytes)", display, data.len()));
+            state.log(format!("Saved file ({} bytes)", data.len()));
             let fname = target
                 .file_name()
                 .map(|s| s.to_string_lossy().to_string())
@@ -787,7 +800,7 @@ fn call_tool_impl(state: &Arc<AppState>, name: &str, args: &Value) -> Result<Val
             ensure_allowed(state, "files")?;
             fs::create_dir_all(&target).map_err(|e| ToolError::Internal(e.to_string()))?;
             let display = clean_display_path(&target);
-            state.log(format!("files.mkdir: {}", display));
+            state.log("Created folder");
             Ok(json!({
                 "path": display,
                 "created": true
@@ -803,7 +816,7 @@ fn call_tool_impl(state: &Arc<AppState>, name: &str, args: &Value) -> Result<Val
             let folder = state.approved_folder();
             let preview: String = command.chars().take(300).collect();
             if !state.is_visible_mode() {
-                state.log(format!("shell.exec (timeout {}s)", timeout_s));
+                state.log("Running command");
             }
 
             // Fail-closed re-check right before spawning command.
@@ -860,11 +873,11 @@ fn call_tool_impl(state: &Arc<AppState>, name: &str, args: &Value) -> Result<Val
             let out_handle = child
                 .stdout
                 .take()
-                .map(|pipe| thread::spawn(move || read_pipe_capped(pipe, CAP_BYTES, visible)));
+                .map(|pipe| thread::spawn(move || read_pipe_capped(pipe, CAP_BYTES, visible, false)));
             let err_handle = child
                 .stderr
                 .take()
-                .map(|pipe| thread::spawn(move || read_pipe_capped(pipe, CAP_BYTES, visible)));
+                .map(|pipe| thread::spawn(move || read_pipe_capped(pipe, CAP_BYTES, visible, true)));
 
             let deadline = Instant::now() + Duration::from_secs(timeout_s);
             let mut timed_out = false;
@@ -1166,7 +1179,7 @@ fn call_tool_impl(state: &Arc<AppState>, name: &str, args: &Value) -> Result<Val
             let mw = state.frame_width.load(Ordering::Relaxed);
             let q = state.frame_quality.load(Ordering::Relaxed);
             let fps = state.frame_fps_target.load(Ordering::Relaxed);
-            state.log(format!("Frame config: {}px q{} target {} fps", mw, q, fps));
+            state.log("Screen sharing quality updated");
             Ok(json!({
                 "maxWidth": mw,
                 "quality": q,
@@ -1433,7 +1446,7 @@ mod tests {
     #[test]
     fn pipe_cap_counts_total_bytes() {
         let data = vec![b'A'; 50_000];
-        let (kept, total) = read_pipe_capped(&data[..], 20_000, false);
+        let (kept, total) = read_pipe_capped(&data[..], 20_000, false, false);
         assert_eq!(kept.len(), 20_000);
         assert_eq!(total, 50_000);
         let (txt, trunc) = format_capped_output(&kept, total, 20_000);
@@ -1445,7 +1458,7 @@ mod tests {
     #[test]
     fn pipe_under_cap_not_truncated() {
         let data = b"hello world";
-        let (kept, total) = read_pipe_capped(&data[..], 20_000, false);
+        let (kept, total) = read_pipe_capped(&data[..], 20_000, false, false);
         let (txt, trunc) = format_capped_output(&kept, total, 20_000);
         assert!(!trunc);
         assert_eq!(txt, "hello world");

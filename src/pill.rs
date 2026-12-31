@@ -39,7 +39,7 @@ const BOT_R: f32 = 18.0; // measured ~18.3px CSS bottom convex corner radius
 const GLOW_FALLOFF_PX: f32 = 26.0; // ~26px CSS continuous glow spread
 const GLOW_PAD: f32 = 28.0; // transparent margin around silhouette for full glow
 const WIN_BASE_W: f32 = NOTCH_W + (SHOULDER_R + GLOW_PAD) * 2.0; // 398px logical
-const PANEL_EXTRA_H: f32 = 54.0;
+const PANEL_EXTRA_H: f32 = 74.0;
 
 // Exact reference notch glow profile (stronger than border: peak ~#928a8c vs border ~#7c7677)
 // Matches CSS drop-shadow(0 0 2px 90%) + drop-shadow(0 0 12px 70%) on #E4DBD2 over dark bg.
@@ -183,7 +183,7 @@ enum HitId {
     ChevronBtn,
     PauseBtn,
     StopBtn,
-    PanelPause,
+    PanelModeChip,
     PanelOpenDash,
 }
 
@@ -918,10 +918,19 @@ fn render_notch(ctx: &mut PillCtx) -> Option<Pixmap> {
     if let Some(ref action_txt) = live_action {
         let max_txt_w = (pause_x - name_x - 8.0 * s).max(40.0 * s);
         let mut shown = action_txt.clone();
-        while !shown.is_empty()
-            && measure_text(&ctx.fonts, &mut ctx.glyph_cache, 2, font_px, &shown) > max_txt_w
-        {
-            shown.pop();
+        if measure_text(&ctx.fonts, &mut ctx.glyph_cache, 2, font_px, &shown) > max_txt_w {
+            while !shown.is_empty()
+                && measure_text(
+                    &ctx.fonts,
+                    &mut ctx.glyph_cache,
+                    2,
+                    font_px,
+                    &format!("{}\u{2026}", shown),
+                ) > max_txt_w
+            {
+                shown.pop();
+            }
+            shown.push('\u{2026}');
         }
         draw_text(
             &mut pm,
@@ -1014,8 +1023,20 @@ fn render_notch(ctx: &mut PillCtx) -> Option<Pixmap> {
     let sq = 8.0 * s * sc_s;
     fill_rrect(&mut pm, scx - sq * 0.5, scy - sq * 0.5, sq, sq, 1.6 * s, TEXT_PRIMARY);
 
-    // Expand chevron for Open dashboard row
+    // Expand chevron with subtle circular hover halo
     let (h_c, _p_c) = get_anim(ctx, HitId::ChevronBtn);
+    if h_c > 0.01 {
+        let halo_d = 24.0 * s;
+        fill_rrect(
+            &mut pm,
+            chev_x - halo_d * 0.5,
+            cy - halo_d * 0.5,
+            halo_d,
+            halo_d,
+            halo_d * 0.5,
+            (255, 255, 255, (32.0 * h_c).round().clamp(0.0, 255.0) as u8),
+        );
+    }
     let chev_angle = std::f32::consts::FRAC_PI_2
         - ctx.expand_anim.pos.clamp(0.0, 1.0) * std::f32::consts::PI;
     let chev_col = lerp_col(TEXT_DIM, TEXT_PRIMARY, h_c);
@@ -1051,43 +1072,91 @@ fn render_notch(ctx: &mut PillCtx) -> Option<Pixmap> {
         h: bar_h - bezel_h,
     });
 
-    // Expandable dashboard row (same behavior as previous pill)
-    if panel_h > 14.0 * s {
+    // Expandable drawer: live context (permission count + mode chip) & Open dashboard primary CTA
+    if panel_h > 20.0 * s {
         fill_rect(&mut pm, bx + 14.0 * s, bar_h, body_w - 28.0 * s, 1.0, ROW_DIVIDER);
         let pad = 14.0 * s;
-        let gap = 8.0 * s;
-        let bw = (body_w - pad * 2.0 - gap) * 0.5;
-        let bh = 34.0 * s;
-        let by = bar_h + (panel_h - bh) * 0.5;
-        let sharing_on = ctx.state.perm("screen_sharing") || ctx.state.perm("screen_control");
-
-        let (h_pp, p_pp) = get_anim(ctx, HitId::PanelPause);
-        draw_button(
+        let vis_on = ctx.state.is_visible_mode();
+        let on_cnt = [
+            "screen_sharing",
+            "screen_control",
+            "files",
+            "apps",
+            "device",
+            "shell",
+            "power",
+        ]
+        .iter()
+        .filter(|k| ctx.state.perm(k))
+        .count();
+        let mode_name = if vis_on { "Visible" } else { "Stealth" };
+        let summary = match on_cnt {
+            0 => format!("No permissions ON \u{00B7} {}", mode_name),
+            1 => format!("1 permission ON \u{00B7} {}", mode_name),
+            n => format!("{} permissions ON \u{00B7} {}", n, mode_name),
+        };
+        let sum_px = 11.2 * s;
+        draw_text(
             &mut pm,
-            &mut ctx.hits,
             &ctx.fonts,
             &mut ctx.glyph_cache,
-            h_pp,
-            p_pp,
-            HitId::PanelPause,
+            1,
+            sum_px,
+            bx + pad,
+            bar_h + 20.0 * s,
+            &summary,
+            TEXT_DIM,
+        );
+
+        let gap = 8.0 * s;
+        let chip_w = 104.0 * s;
+        let dash_w = body_w - pad * 2.0 - gap - chip_w;
+        let bh = 32.0 * s;
+        let by = bar_h + 29.0 * s;
+
+        let (h_mc, p_mc) = get_anim(ctx, HitId::PanelModeChip);
+        let mc_bg = lerp_col(
+            lerp_col(SECONDARY, SECONDARY_HOVER, h_mc),
+            SECONDARY_PRESS,
+            p_mc.clamp(0.0, 1.0),
+        );
+        fill_rrect(&mut pm, bx + pad, by, chip_w, bh, 9.0 * s, mc_bg);
+        stroke_rrect(
+            &mut pm,
             bx + pad,
             by,
-            bw,
+            chip_w,
             bh,
-            10.0 * s,
-            if paused { "Resume" } else { "Pause" },
-            12.0 * s,
-            if paused { ACTIVE_DOT } else { SECONDARY },
-            if paused { ACCENT_HOVER } else { SECONDARY_HOVER },
-            if paused { ACCENT_PRESS } else { SECONDARY_PRESS },
-            if paused { ACCENT_INK } else { TEXT_PRIMARY },
-            paused || sharing_on,
+            9.0 * s,
+            1.0,
+            if vis_on { (126, 226, 184, 145) } else { SECONDARY_BORDER },
         );
-        if !paused && sharing_on {
-            stroke_rrect(&mut pm, bx + pad, by, bw, bh, 10.0 * s, 1.0, SECONDARY_BORDER);
-        }
+        let dot_c = if vis_on { (126, 226, 184, 255) } else { PAUSED_GREY };
+        let dot_d = 6.0 * s;
+        let mc_lbl = if vis_on { "Visible" } else { "Stealth" };
+        let mc_tw = measure_text(&ctx.fonts, &mut ctx.glyph_cache, 2, 11.8 * s, mc_lbl);
+        let mc_gx = bx + pad + (chip_w - (dot_d + 6.0 * s + mc_tw)) * 0.5;
+        fill_rrect(&mut pm, mc_gx, by + (bh - dot_d) * 0.5, dot_d, dot_d, dot_d * 0.5, dot_c);
+        draw_text(
+            &mut pm,
+            &ctx.fonts,
+            &mut ctx.glyph_cache,
+            2,
+            11.8 * s,
+            mc_gx + dot_d + 6.0 * s,
+            by + bh * 0.5 + 4.0 * s,
+            mc_lbl,
+            TEXT_PRIMARY,
+        );
+        ctx.hits.push(HitRect {
+            id: HitId::PanelModeChip,
+            x: bx + pad,
+            y: by,
+            w: chip_w,
+            h: bh,
+        });
 
-        let bx2 = bx + pad + bw + gap;
+        let bx2 = bx + pad + chip_w + gap;
         let (h_od, p_od) = get_anim(ctx, HitId::PanelOpenDash);
         draw_button(
             &mut pm,
@@ -1099,21 +1168,66 @@ fn render_notch(ctx: &mut PillCtx) -> Option<Pixmap> {
             HitId::PanelOpenDash,
             bx2,
             by,
-            bw,
+            dash_w,
             bh,
-            10.0 * s,
+            9.0 * s,
             "Open dashboard",
             12.0 * s,
-            SECONDARY,
-            SECONDARY_HOVER,
-            SECONDARY_PRESS,
-            TEXT_PRIMARY,
+            ACTIVE_DOT,
+            ACCENT_HOVER,
+            ACCENT_PRESS,
+            ACCENT_INK,
             true,
         );
-        stroke_rrect(&mut pm, bx2, by, bw, bh, 10.0 * s, 1.0, SECONDARY_BORDER);
     }
 
     Some(pm)
+}
+
+fn render_tooltip_overlay(ctx: &mut PillCtx, surf_w: i32, surf_h: i32) -> Option<(Pixmap, i32, i32)> {
+    if ctx.drag_active || ctx.show_t < 0.85 {
+        return None;
+    }
+    let paused = ctx.state.sharing_paused.load(Ordering::SeqCst);
+    let (label, anchor_cx) = {
+        let s = ctx.scale;
+        let bx = (GLOW_PAD + SHOULDER_R) * s;
+        let body_w = (ctx.win_w as f32 - bx * 2.0).max(100.0 * s);
+        let btn_d = 26.0 * s;
+        match ctx.hovered {
+            Some(HitId::PauseBtn) => (
+                if paused { "Resume agent" } else { "Pause all (keeps code)" },
+                bx + body_w - 94.0 * s + btn_d * 0.5,
+            ),
+            Some(HitId::StopBtn) => (
+                "Stop & turn permissions off (keeps code)",
+                bx + body_w - 62.0 * s + btn_d * 0.5,
+            ),
+            Some(HitId::ChevronBtn) if !ctx.expanded => ("Options", bx + body_w - 22.0 * s),
+            _ => return None,
+        }
+    };
+    let s = ctx.scale;
+    let fpx = 11.0 * s;
+    let tw = (measure_text(&ctx.fonts, &mut ctx.glyph_cache, 1, fpx, label) + 18.0 * s).ceil();
+    let th = (22.0 * s).ceil();
+    let tx = (anchor_cx - tw * 0.5).clamp(6.0 * s, (surf_w as f32 - tw - 6.0 * s).max(6.0 * s));
+    let ty = (ctx.body_h + 5.0 * s).min((surf_h as f32 - th - 1.0).max(0.0));
+    let mut tpm = Pixmap::new(tw as u32, th as u32)?;
+    fill_rrect(&mut tpm, 0.0, 0.0, tw, th, 7.0 * s, (22, 24, 28, 248));
+    stroke_rrect(&mut tpm, 0.0, 0.0, tw, th, 7.0 * s, 1.0, (255, 255, 255, 44));
+    draw_text(
+        &mut tpm,
+        &ctx.fonts,
+        &mut ctx.glyph_cache,
+        1,
+        fpx,
+        9.0 * s,
+        th * 0.5 + 3.8 * s,
+        label,
+        TEXT_PRIMARY,
+    );
+    Some((tpm, tx.round() as i32, ty.round() as i32))
 }
 
 fn push_layered(hwnd: HWND, ctx: &mut PillCtx, pm: &Pixmap) {
@@ -1218,6 +1332,49 @@ fn push_layered(hwnd: HWND, ctx: &mut PillCtx, pm: &Pixmap) {
 
     let slide_y = -((1.0 - show_eased) * body_h).round() as i32;
     ctx.pos_y = slide_y;
+
+    // Composite hover tooltip pill on top of glow/surface without altering notch silhouette SDF.
+    if let Some((tpm, tx, ty)) = render_tooltip_overlay(ctx, w, h) {
+        let tw = tpm.width() as i32;
+        let th = tpm.height() as i32;
+        let tsrc = tpm.data();
+        for ry in 0..th {
+            let dy = ty + ry;
+            if dy < 0 || dy >= h {
+                continue;
+            }
+            for rx in 0..tw {
+                let dx = tx + rx;
+                if dx < 0 || dx >= w {
+                    continue;
+                }
+                let si = ((ry * tw + rx) * 4) as usize;
+                let sa = tsrc[si + 3] as f32 / 255.0;
+                if sa <= 0.002 {
+                    continue;
+                }
+                let sr = tsrc[si] as f32 / 255.0;
+                let sg = tsrc[si + 1] as f32 / 255.0;
+                let sb = tsrc[si + 2] as f32 / 255.0;
+                let di = (dy * w + dx) as usize;
+                let cur = dst[di];
+                let da = ((cur >> 24) & 0xFF) as f32 / 255.0;
+                let dr = ((cur >> 16) & 0xFF) as f32 / 255.0;
+                let dg = ((cur >> 8) & 0xFF) as f32 / 255.0;
+                let db = (cur & 0xFF) as f32 / 255.0;
+                let inv = 1.0 - sa;
+                let oa = (sa + da * inv).clamp(0.0, 1.0);
+                // tiny_skia pixels are premultiplied
+                let or_ = (sr + dr * inv).clamp(0.0, 1.0);
+                let og = (sg + dg * inv).clamp(0.0, 1.0);
+                let ob = (sb + db * inv).clamp(0.0, 1.0);
+                dst[di] = (((oa * 255.0).round() as u32) << 24)
+                    | (((or_ * 255.0).round() as u32) << 16)
+                    | (((og * 255.0).round() as u32) << 8)
+                    | ((ob * 255.0).round() as u32);
+            }
+        }
+    }
 
     let size = SIZE { cx: w, cy: h };
     let pt_src = POINT { x: 0, y: 0 };
@@ -1357,12 +1514,31 @@ fn handle_click(hwnd: HWND, ctx: &mut PillCtx, id: HitId) {
             }
             set_timer_ms(hwnd, ctx, ANIM_TICK_MS);
         }
-        HitId::PauseBtn | HitId::PanelPause => {
+        HitId::PauseBtn => {
             let paused = ctx.state.sharing_paused.load(Ordering::SeqCst);
             if ctx.state.perm("screen_sharing") || ctx.state.perm("screen_control") || paused {
                 set_timer_ms(hwnd, ctx, ANIM_TICK_MS);
                 ctx.state.set_sharing_paused(!paused, "top notch");
             }
+        }
+        HitId::PanelModeChip => {
+            let next_vis = {
+                let mut cfg = ctx.state.cfg.lock().unwrap();
+                cfg.visible_mode = !cfg.visible_mode;
+                crate::config::save_config(&cfg);
+                cfg.visible_mode
+            };
+            if !next_vis {
+                *ctx.state.current_action.lock().unwrap() = None;
+                crate::console_view::hide_now();
+            }
+            ctx.state.log(if next_vis {
+                "Switched to Visible mode"
+            } else {
+                "Switched to Stealth mode"
+            });
+            ctx.state.notify_ui(crate::state::WM_APP_REFRESH);
+            ctx.state.notify_pill();
         }
         HitId::StopBtn => {
             // Notch red Stop turns all permissions OFF and stops the server WITHOUT rotating pairing code.

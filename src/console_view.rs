@@ -8,32 +8,46 @@ use crate::state::AppState;
 use crate::win32::wide;
 use std::collections::VecDeque;
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicIsize, Ordering};
+use std::sync::atomic::{AtomicI32, AtomicIsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
-use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
-use windows_sys::Win32::Graphics::Gdi::{DeleteObject, HBRUSH, HDC, HFONT};
-use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+use std::time::{Duration, Instant};
+use windows_sys::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows_sys::Win32::Graphics::Gdi::{
+    BeginPaint, BitBlt, CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, EndPaint,
+    InvalidateRect, SelectObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, HBRUSH,
+    HDC, HFONT, PAINTSTRUCT, SRCCOPY,
+};
+use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, LoadLibraryW};
 use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DispatchMessageW, GetClientRect, GetForegroundWindow,
-    GetMessageW, GetWindowRect, KillTimer, LoadCursorW, MoveWindow, PostMessageW, RegisterClassW,
-    SendMessageW, SetTimer, SetWindowPos, SetWindowTextW, ShowWindow, SystemParametersInfoW,
+    GetMessageW, GetWindowRect, KillTimer, LoadCursorW, MoveWindow, PostMessageW,
+    RegisterClassW, SendMessageW, SetTimer, SetWindowPos, ShowWindow, SystemParametersInfoW,
     TranslateMessage, HWND_TOPMOST, IDC_ARROW, MSG, SPI_GETWORKAREA, SWP_NOACTIVATE, SWP_NOMOVE,
-    SWP_NOSIZE, SW_HIDE, SW_SHOWNOACTIVATE, WM_ACTIVATE, WM_CLOSE, WM_DESTROY, WM_SETFONT,
-    WM_SIZE, WM_TIMER, WNDCLASSW, WS_CHILD, WS_OVERLAPPEDWINDOW, WS_VISIBLE, WS_VSCROLL,
+    SWP_NOSIZE, SW_HIDE, SW_SHOWNOACTIVATE, WM_ACTIVATE, WM_CLOSE, WM_DESTROY, WM_LBUTTONDOWN,
+    WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_SETFONT, WM_SETICON, WM_SIZE,
+    WM_TIMER, WNDCLASSW, WS_CHILD, WS_OVERLAPPEDWINDOW, WS_VISIBLE,
 };
+
+static ICON_ICO_BYTES: &[u8] = include_bytes!("../assets/icon.ico");
 
 const WM_APP_CONSOLE_FLUSH: u32 = 0x8000 + 70;
 const WM_APP_CONSOLE_HIDE: u32 = 0x8000 + 71;
 const WM_EXITSIZEMOVE: u32 = 0x0232;
 const WM_CTLCOLORSTATIC: u32 = 0x0138;
 const WM_CTLCOLOREDIT: u32 = 0x0133;
+const WM_ERASEBKGND: u32 = 0x0014;
 const TIMER_HIDE_ID: usize = 1;
+const TIMER_TICK_ID: usize = 2;
 const HIDE_DELAY_MS: u32 = 2000;
+const TICK_INTERVAL_MS: u32 = 33;
 const MAX_BUF_BYTES: usize = 200 * 1024;
+const ICON_SMALL: WPARAM = 0;
+const ICON_BIG: WPARAM = 1;
 
-// Edit control styles/messages
+// Edit / RichEdit styles & messages
 const ES_MULTILINE: u32 = 0x0004;
 const ES_AUTOVSCROLL: u32 = 0x0040;
 const ES_READONLY: u32 = 0x0800;
@@ -42,12 +56,69 @@ const EM_REPLACESEL: u32 = 0x00C2;
 const EM_SCROLLCARET: u32 = 0x00B7;
 const EM_SETLIMITTEXT: u32 = 0x00C5;
 const EM_SETMARGINS: u32 = 0x00D3;
+const EM_GETLINECOUNT: u32 = 0x00BA;
+const EM_GETFIRSTVISIBLELINE: u32 = 0x00CE;
+const EM_LINESCROLL: u32 = 0x00B6;
+const EM_GETTEXTLENGTH: u32 = 0x000E;
+const EM_EXSETSEL: u32 = 0x0437;
+const EM_SETBKGNDCOLOR: u32 = 0x0443;
+const EM_SETCHARFORMAT: u32 = 0x0444;
+const EM_GETSCROLLPOS: u32 = 0x04DD;
+const EM_SETSCROLLPOS: u32 = 0x04DE;
 const EC_LEFTMARGIN: usize = 0x0001;
 const EC_RIGHTMARGIN: usize = 0x0002;
+const SCF_SELECTION: WPARAM = 0x0001;
+const CFM_COLOR: u32 = 0x4000_0000;
 
 // Dark theme colors (Win32 COLORREF 0x00BBGGRR)
-const BG_COLORREF: u32 = 0x000C_0B0B; // #0b0b0c
-const FG_COLORREF: u32 = 0x00E4_E4E7; // soft crisp light grey
+const BG_COLORREF: COLORREF = 0x000C_0B0B; // #0b0b0c
+const DIV_COLORREF: COLORREF = 0x0032_2D28; // #282d32 subtle command divider
+const TS_COLORREF: COLORREF = 0x009E_948B; // #8b949e muted timestamp
+const CMD_COLORREF: COLORREF = 0x00FF_FFFF; // #ffffff crisp command
+const OUT_COLORREF: COLORREF = 0x00E7_E4E4; // #e4e4e7 stdout
+const ERR_COLORREF: COLORREF = 0x007B_7BFF; // #ff7b7b soft red stderr / error / timeout
+const OK_COLORREF: COLORREF = 0x00B8_E27E; // #7ee2b8 mint [exit 0]
+
+// Status strip colors (RGBA for tiny_skia)
+const BAR_BG: (u8, u8, u8, u8) = (17, 19, 22, 255); // #111316
+const BAR_HAIRLINE: (u8, u8, u8, u8) = (255, 255, 255, 24);
+const MINT_RGBA: (u8, u8, u8, u8) = (126, 226, 184, 255);
+const GREY_RGBA: (u8, u8, u8, u8) = (154, 160, 164, 255);
+const TEXT_MUTED_RGBA: (u8, u8, u8, u8) = (163, 173, 177, 255);
+const SB_BG_RGBA: (u8, u8, u8, u8) = (11, 11, 12, 255);
+const SB_TRACK_RGBA: (u8, u8, u8, u8) = (23, 25, 30, 255);
+const SB_THUMB_RGBA: (u8, u8, u8, u8) = (56, 62, 68, 255);
+const SB_THUMB_HOT_RGBA: (u8, u8, u8, u8) = (88, 96, 104, 255);
+
+#[repr(C)]
+struct CharFormat2W {
+    cb_size: u32,
+    dw_mask: u32,
+    dw_effects: u32,
+    y_height: i32,
+    y_offset: i32,
+    cr_text_color: COLORREF,
+    b_char_set: u8,
+    b_pitch_and_family: u8,
+    sz_face_name: [u16; 32],
+    w_weight: u16,
+    s_spacing: i16,
+    cr_back_color: COLORREF,
+    lcid: u32,
+    dw_reserved: u32,
+    s_style: i16,
+    w_kerning: u16,
+    b_underline_type: u8,
+    b_animation: u8,
+    b_rev_author: u8,
+    b_underline_color: u8,
+}
+
+#[repr(C)]
+struct CharRange {
+    cp_min: i32,
+    cp_max: i32,
+}
 
 extern "system" {
     fn CreateSolidBrush(color: u32) -> HBRUSH;
@@ -77,10 +148,37 @@ extern "system" {
     ) -> i32;
 }
 
+#[derive(Clone, Copy)]
+enum RunKind {
+    Divider,
+    Timestamp,
+    Command,
+    Stdout,
+    Stderr,
+    ExitOk,
+    ExitErr,
+    Muted,
+}
+
+impl RunKind {
+    fn colorref(self) -> COLORREF {
+        match self {
+            RunKind::Divider => DIV_COLORREF,
+            RunKind::Timestamp => TS_COLORREF,
+            RunKind::Command => CMD_COLORREF,
+            RunKind::Stdout => OUT_COLORREF,
+            RunKind::Stderr => ERR_COLORREF,
+            RunKind::ExitOk => OK_COLORREF,
+            RunKind::ExitErr => ERR_COLORREF,
+            RunKind::Muted => TS_COLORREF,
+        }
+    }
+}
+
 enum ConsoleEvent {
-    Begin { header: String },
-    Output { text: String },
-    End { footer: String },
+    Begin { ts: String, cmd: String },
+    Output { text: String, is_err: bool },
+    End { footer: String, kind: RunKind },
 }
 
 struct SharedQueue {
@@ -209,6 +307,7 @@ pub fn normalize_crlf(raw: &str) -> String {
     out
 }
 
+#[cfg(test)]
 pub fn cap_buffer(buf: &mut String, max_bytes: usize) -> bool {
     if buf.len() <= max_bytes {
         return false;
@@ -217,7 +316,6 @@ pub fn cap_buffer(buf: &mut String, max_bytes: usize) -> bool {
     while cut < buf.len() && !buf.is_char_boundary(cut) {
         cut += 1;
     }
-    // Prefer trimming at a clean newline boundary when available
     if let Some(rel) = buf[cut..].find('\n') {
         cut += rel + 1;
     }
@@ -228,44 +326,84 @@ pub fn cap_buffer(buf: &mut String, max_bytes: usize) -> bool {
 pub fn begin_command(cmd_preview: &str) {
     let (hh, mm, ss) = local_hms();
     let single = cmd_preview.replace(['\r', '\n'], " ");
-    let header = format!("[{:02}:{:02}:{:02}] > {}\r\n", hh, mm, ss, single);
-    push_event(ConsoleEvent::Begin { header });
+    let ts = format!("[{:02}:{:02}:{:02}] ", hh, mm, ss);
+    let cmd = format!("> {}\r\n", single);
+    push_event(ConsoleEvent::Begin { ts, cmd });
 }
 
 pub fn append_output(bytes: &[u8]) {
+    append_stream(bytes, false);
+}
+
+pub fn append_stderr(bytes: &[u8]) {
+    append_stream(bytes, true);
+}
+
+fn append_stream(bytes: &[u8], is_err: bool) {
     if bytes.is_empty() {
         return;
     }
     let lossy = String::from_utf8_lossy(bytes);
     let text = normalize_crlf(&lossy);
     if !text.is_empty() {
-        push_event(ConsoleEvent::Output { text });
+        push_event(ConsoleEvent::Output { text, is_err });
     }
 }
 
 pub fn end_command(exit_code: Option<i32>, timed_out: bool) {
-    let footer = if timed_out {
-        "\r\n[timed out]\r\n\r\n".to_string()
+    let (footer, kind) = if timed_out {
+        ("[timed out]\r\n".to_string(), RunKind::ExitErr)
     } else if let Some(code) = exit_code {
-        format!("\r\n[exit {}]\r\n\r\n", code)
+        let k = if code == 0 {
+            RunKind::ExitOk
+        } else {
+            RunKind::ExitErr
+        };
+        (format!("[exit {}]\r\n", code), k)
     } else {
-        "\r\n[finished]\r\n\r\n".to_string()
+        ("[finished]\r\n".to_string(), RunKind::Muted)
     };
-    push_event(ConsoleEvent::End { footer });
+    push_event(ConsoleEvent::End { footer, kind });
+}
+
+#[derive(Clone, Copy)]
+struct ChromeSnap {
+    active_cmds: usize,
+    user_focused: bool,
+    hide_deadline: Option<Instant>,
+    total_lines: i32,
+    first_visible_line: i32,
+    visible_lines: i32,
+    sb_hover: bool,
+    sb_dragging: bool,
 }
 
 struct WindowState {
     edit: HWND,
+    is_richedit: bool,
     bg_brush: HBRUSH,
     font: HFONT,
-    buffer: String,
+    icon_big: windows_sys::Win32::UI::WindowsAndMessaging::HICON,
+    icon_small: windows_sys::Win32::UI::WindowsAndMessaging::HICON,
+    ui_font: fontdue::Font,
+    glyph_cache: std::collections::HashMap<(u8, u32, char), (fontdue::Metrics, Vec<u8>)>,
+    total_utf16_len: usize,
+    has_commands: bool,
     active_cmds: usize,
     user_focused: bool,
     timer_on: bool,
+    tick_on: bool,
+    hide_deadline: Option<Instant>,
+    sb_hover: bool,
+    sb_dragging: bool,
+    sb_drag_offset_y: f32,
+    scale: f32,
 }
 
 static BG_BRUSH: AtomicIsize = AtomicIsize::new(0);
 static EDIT_HWND: AtomicIsize = AtomicIsize::new(0);
+static STATUS_H_PX: AtomicI32 = AtomicI32::new(28);
+static SB_W_PX: AtomicI32 = AtomicI32::new(12);
 
 unsafe impl Send for WindowState {}
 
@@ -278,10 +416,20 @@ fn win_state() -> &'static Mutex<Option<WindowState>> {
 unsafe fn set_hide_timer(hwnd: HWND, st: &mut WindowState, want: bool) {
     if want {
         SetTimer(hwnd, TIMER_HIDE_ID, HIDE_DELAY_MS, None);
+        SetTimer(hwnd, TIMER_TICK_ID, TICK_INTERVAL_MS, None);
         st.timer_on = true;
-    } else if st.timer_on {
-        KillTimer(hwnd, TIMER_HIDE_ID);
-        st.timer_on = false;
+        st.tick_on = true;
+        st.hide_deadline = Some(Instant::now() + Duration::from_millis(HIDE_DELAY_MS as u64));
+    } else {
+        if st.timer_on {
+            KillTimer(hwnd, TIMER_HIDE_ID);
+            st.timer_on = false;
+        }
+        if st.tick_on {
+            KillTimer(hwnd, TIMER_TICK_ID);
+            st.tick_on = false;
+        }
+        st.hide_deadline = None;
     }
 }
 
@@ -290,20 +438,59 @@ unsafe fn is_window_or_child_focused(hwnd: HWND, edit: HWND) -> bool {
     !fg.is_null() && (fg == hwnd || fg == edit)
 }
 
-unsafe fn append_text_to_edit(st: &mut WindowState, chunk: &str) {
-    let prev_utf16_len = st.buffer.encode_utf16().count();
-    st.buffer.push_str(chunk);
-    let trimmed = cap_buffer(&mut st.buffer, MAX_BUF_BYTES);
-    if trimmed {
-        let full_w = wide(&st.buffer);
-        SetWindowTextW(st.edit, full_w.as_ptr());
-        let end = st.buffer.encode_utf16().count();
-        SendMessageW(st.edit, EM_SETSEL, end, end as LPARAM);
-    } else {
-        let chunk_w = wide(chunk);
-        SendMessageW(st.edit, EM_SETSEL, prev_utf16_len, prev_utf16_len as LPARAM);
-        SendMessageW(st.edit, EM_REPLACESEL, 0, chunk_w.as_ptr() as LPARAM);
+unsafe fn set_sel_color(edit: HWND, color: COLORREF) {
+    let mut cf: CharFormat2W = std::mem::zeroed();
+    cf.cb_size = std::mem::size_of::<CharFormat2W>() as u32;
+    cf.dw_mask = CFM_COLOR;
+    cf.cr_text_color = color;
+    SendMessageW(
+        edit,
+        EM_SETCHARFORMAT,
+        SCF_SELECTION,
+        &cf as *const _ as LPARAM,
+    );
+}
+
+unsafe fn append_colored_run(st: &mut WindowState, text: &str, kind: RunKind) {
+    if text.is_empty() {
+        return;
     }
+    let chunk_u16 = text.encode_utf16().count();
+    let max_u16 = MAX_BUF_BYTES;
+    if st.total_utf16_len + chunk_u16 > max_u16 {
+        let trim = ((st.total_utf16_len + chunk_u16) - max_u16 + 4096).min(st.total_utf16_len);
+        if st.is_richedit {
+            let rng = CharRange {
+                cp_min: 0,
+                cp_max: trim as i32,
+            };
+            SendMessageW(st.edit, EM_EXSETSEL, 0, &rng as *const _ as LPARAM);
+        } else {
+            SendMessageW(st.edit, EM_SETSEL, 0, trim as LPARAM);
+        }
+        let empty = wide("");
+        SendMessageW(st.edit, EM_REPLACESEL, 0, empty.as_ptr() as LPARAM);
+        st.total_utf16_len = st.total_utf16_len.saturating_sub(trim);
+    }
+
+    let end = if st.is_richedit {
+        SendMessageW(st.edit, EM_GETTEXTLENGTH, 0, 0).max(0) as usize
+    } else {
+        st.total_utf16_len
+    };
+    if st.is_richedit {
+        let rng = CharRange {
+            cp_min: end as i32,
+            cp_max: end as i32,
+        };
+        SendMessageW(st.edit, EM_EXSETSEL, 0, &rng as *const _ as LPARAM);
+        set_sel_color(st.edit, kind.colorref());
+    } else {
+        SendMessageW(st.edit, EM_SETSEL, end, end as LPARAM);
+    }
+    let text_w = wide(text);
+    SendMessageW(st.edit, EM_REPLACESEL, 0, text_w.as_ptr() as LPARAM);
+    st.total_utf16_len = end + chunk_u16;
     SendMessageW(st.edit, EM_SCROLLCARET, 0, 0);
 }
 
@@ -339,18 +526,35 @@ unsafe fn flush_events(hwnd: HWND) {
         };
         for ev in pending {
             match ev {
-                ConsoleEvent::Begin { header } => {
+                ConsoleEvent::Begin { ts, cmd } => {
                     st.active_cmds += 1;
                     set_hide_timer(hwnd, st, false);
                     need_show = true;
-                    append_text_to_edit(st, &header);
+                    if st.has_commands {
+                        append_colored_run(
+                            st,
+                            "\r\n────────────────────────────────────────────────────────────\r\n",
+                            RunKind::Divider,
+                        );
+                    }
+                    st.has_commands = true;
+                    append_colored_run(st, &ts, RunKind::Timestamp);
+                    append_colored_run(st, &cmd, RunKind::Command);
                 }
-                ConsoleEvent::Output { text } => {
-                    append_text_to_edit(st, &text);
+                ConsoleEvent::Output { text, is_err } => {
+                    append_colored_run(
+                        st,
+                        &text,
+                        if is_err {
+                            RunKind::Stderr
+                        } else {
+                            RunKind::Stdout
+                        },
+                    );
                 }
-                ConsoleEvent::End { footer } => {
+                ConsoleEvent::End { footer, kind } => {
                     st.active_cmds = st.active_cmds.saturating_sub(1);
-                    append_text_to_edit(st, &footer);
+                    append_colored_run(st, &footer, kind);
                     let focused = st.user_focused || is_window_or_child_focused(hwnd, st.edit);
                     if st.active_cmds == 0 && !focused {
                         set_hide_timer(hwnd, st, true);
@@ -361,6 +565,347 @@ unsafe fn flush_events(hwnd: HWND) {
     }
     if need_show {
         show_no_activate(hwnd);
+    }
+    InvalidateRect(hwnd, std::ptr::null(), 0);
+}
+
+fn fill_px_rect(pm: &mut tiny_skia::Pixmap, x: f32, y: f32, w: f32, h: f32, col: (u8, u8, u8, u8)) {
+    if w <= 0.0 || h <= 0.0 || col.3 == 0 {
+        return;
+    }
+    let Some(rect) = tiny_skia::Rect::from_xywh(x, y, w, h) else {
+        return;
+    };
+    let mut paint = tiny_skia::Paint::default();
+    paint.set_color_rgba8(col.0, col.1, col.2, col.3);
+    pm.fill_rect(rect, &paint, tiny_skia::Transform::identity(), None);
+}
+
+fn fill_px_rrect(
+    pm: &mut tiny_skia::Pixmap,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    r: f32,
+    col: (u8, u8, u8, u8),
+) {
+    if w <= 0.0 || h <= 0.0 || col.3 == 0 {
+        return;
+    }
+    let r = r.min(w * 0.5).min(h * 0.5).max(0.0);
+    let mut pb = tiny_skia::PathBuilder::new();
+    let k = 0.5522848 * r;
+    pb.move_to(x + r, y);
+    pb.line_to(x + w - r, y);
+    pb.cubic_to(x + w - r + k, y, x + w, y + r - k, x + w, y + r);
+    pb.line_to(x + w, y + h - r);
+    pb.cubic_to(x + w, y + h - r + k, x + w - r + k, y + h, x + w - r, y + h);
+    pb.line_to(x + r, y + h);
+    pb.cubic_to(x + r - k, y + h, x, y + h - r + k, x, y + h - r);
+    pb.line_to(x, y + r);
+    pb.cubic_to(x, y + r - k, x + r - k, y, x + r, y);
+    pb.close();
+    let Some(path) = pb.finish() else {
+        return;
+    };
+    let mut paint = tiny_skia::Paint::default();
+    paint.set_color_rgba8(col.0, col.1, col.2, col.3);
+    paint.anti_alias = true;
+    pm.fill_path(
+        &path,
+        &paint,
+        tiny_skia::FillRule::Winding,
+        tiny_skia::Transform::identity(),
+        None,
+    );
+}
+
+fn draw_ui_text(
+    pm: &mut tiny_skia::Pixmap,
+    font: &fontdue::Font,
+    cache: &mut std::collections::HashMap<(u8, u32, char), (fontdue::Metrics, Vec<u8>)>,
+    bold_key: u8,
+    px: f32,
+    x: f32,
+    baseline_y: f32,
+    text: &str,
+    col: (u8, u8, u8, u8),
+) {
+    let key_px = (px * 2.0).round() as u32;
+    let mut cx = x;
+    let pw = pm.width() as i32;
+    let ph = pm.height() as i32;
+    let data = pm.data_mut();
+    for ch in text.chars() {
+        let entry = cache
+            .entry((bold_key, key_px, ch))
+            .or_insert_with(|| font.rasterize(ch, px));
+        let (m, bmp) = entry;
+        let gx = (cx + m.xmin as f32).round() as i32;
+        let gy = (baseline_y - m.ymin as f32 - m.height as f32).round() as i32;
+        for row in 0..m.height {
+            let dy = gy + row as i32;
+            if dy < 0 || dy >= ph {
+                continue;
+            }
+            for c in 0..m.width {
+                let dx = gx + c as i32;
+                if dx < 0 || dx >= pw {
+                    continue;
+                }
+                let a = bmp[row * m.width + c] as f32 / 255.0;
+                if a <= 0.002 {
+                    continue;
+                }
+                let sa = a * (col.3 as f32 / 255.0);
+                let idx = ((dy * pw + dx) * 4) as usize;
+                let inv = 1.0 - sa;
+                data[idx] = (col.0 as f32 * sa + data[idx] as f32 * inv).round() as u8;
+                data[idx + 1] = (col.1 as f32 * sa + data[idx + 1] as f32 * inv).round() as u8;
+                data[idx + 2] = (col.2 as f32 * sa + data[idx + 2] as f32 * inv).round() as u8;
+                data[idx + 3] = 255;
+            }
+        }
+        cx += m.advance_width;
+    }
+}
+
+unsafe fn blit_strip(hwnd: HWND, pm: &tiny_skia::Pixmap, dst_x: i32, dst_y: i32) {
+    let w = pm.width() as i32;
+    let h = pm.height() as i32;
+    if w <= 0 || h <= 0 {
+        return;
+    }
+    let bmi = BITMAPINFO {
+        bmiHeader: BITMAPINFOHEADER {
+            biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: w,
+            biHeight: -h,
+            biPlanes: 1,
+            biBitCount: 32,
+            biCompression: BI_RGB,
+            biSizeImage: 0,
+            biXPelsPerMeter: 0,
+            biYPelsPerMeter: 0,
+            biClrUsed: 0,
+            biClrImportant: 0,
+        },
+        bmiColors: [std::mem::zeroed(); 1],
+    };
+    let hdc_win = GetDC_local(hwnd);
+    if hdc_win.is_null() {
+        return;
+    }
+    let hdc_mem = CreateCompatibleDC(hdc_win);
+    let mut bits: *mut c_void = std::ptr::null_mut();
+    let hbm = CreateDIBSection(hdc_mem, &bmi, DIB_RGB_COLORS, &mut bits, std::ptr::null_mut(), 0);
+    if !hbm.is_null() && !bits.is_null() {
+        SelectObject(hdc_mem, hbm);
+        let dst = std::slice::from_raw_parts_mut(bits as *mut u32, (w * h) as usize);
+        let src = pm.data();
+        for i in 0..(w * h) as usize {
+            let p = &src[i * 4..i * 4 + 4];
+            dst[i] = ((p[3] as u32) << 24)
+                | ((p[0] as u32) << 16)
+                | ((p[1] as u32) << 8)
+                | (p[2] as u32);
+        }
+        BitBlt(hdc_win, dst_x, dst_y, w, h, hdc_mem, 0, 0, SRCCOPY);
+    }
+    if !hbm.is_null() {
+        DeleteObject(hbm as _);
+    }
+    if !hdc_mem.is_null() {
+        DeleteDC(hdc_mem);
+    }
+    ReleaseDC_local(hwnd, hdc_win);
+}
+
+extern "system" {
+    #[link_name = "GetDC"]
+    fn GetDC_local(hwnd: HWND) -> HDC;
+    #[link_name = "ReleaseDC"]
+    fn ReleaseDC_local(hwnd: HWND, hdc: HDC) -> i32;
+}
+
+unsafe fn query_scroll_metrics(edit: HWND, edit_h: i32, scale: f32) -> (i32, i32, i32) {
+    let total = SendMessageW(edit, EM_GETLINECOUNT, 0, 0).max(1) as i32;
+    let first = SendMessageW(edit, EM_GETFIRSTVISIBLELINE, 0, 0).max(0) as i32;
+    let line_px = (18.5 * scale).max(12.0);
+    let visible = ((edit_h as f32 / line_px).floor() as i32).max(1);
+    (total, first, visible)
+}
+
+unsafe fn sb_thumb_geom(edit_h: f32, snap: ChromeSnap, scale: f32) -> Option<(f32, f32, f32)> {
+    if snap.total_lines <= snap.visible_lines {
+        return None;
+    }
+    let ty = 4.0 * scale;
+    let th = (edit_h - 8.0 * scale).max(12.0);
+    let max_first = (snap.total_lines - snap.visible_lines).max(1) as f32;
+    let ratio = (snap.visible_lines as f32 / snap.total_lines as f32).clamp(0.10, 1.0);
+    let thumb_h = (th * ratio).max(22.0 * scale).min(th);
+    let frac = (snap.first_visible_line as f32 / max_first).clamp(0.0, 1.0);
+    let thumb_y = ty + (th - thumb_h) * frac;
+    Some((ty, th, thumb_y))
+}
+
+unsafe fn paint_chrome(hwnd: HWND, st: &mut WindowState, hdc: HDC) {
+    let mut rc = RECT {
+        left: 0,
+        top: 0,
+        right: 0,
+        bottom: 0,
+    };
+    GetClientRect(hwnd, &mut rc);
+    let cw = (rc.right - rc.left).max(1);
+    let ch = (rc.bottom - rc.top).max(1);
+    let s = st.scale;
+    let bar_h = STATUS_H_PX.load(Ordering::Relaxed).max(20);
+    let sb_w = SB_W_PX.load(Ordering::Relaxed).max(8);
+    let edit_h = (ch - bar_h).max(1);
+
+    let (total_lines, first_line, visible_lines) = query_scroll_metrics(st.edit, edit_h, s);
+    let snap = ChromeSnap {
+        active_cmds: st.active_cmds,
+        user_focused: st.user_focused || is_window_or_child_focused(hwnd, st.edit),
+        hide_deadline: st.hide_deadline,
+        total_lines,
+        first_visible_line: first_line,
+        visible_lines,
+        sb_hover: st.sb_hover,
+        sb_dragging: st.sb_dragging,
+    };
+
+    // 1. Paint dark custom right scrollbar strip
+    if let Some(mut sb_pm) = tiny_skia::Pixmap::new(sb_w as u32, edit_h as u32) {
+        sb_pm.fill(tiny_skia::Color::from_rgba8(
+            SB_BG_RGBA.0,
+            SB_BG_RGBA.1,
+            SB_BG_RGBA.2,
+            255,
+        ));
+        let track_w = (6.0 * s).max(4.0);
+        let tx = ((sb_w as f32) - track_w) * 0.5;
+        let ty = 4.0 * s;
+        let th = (edit_h as f32 - 8.0 * s).max(12.0);
+        fill_px_rrect(&mut sb_pm, tx, ty, track_w, th, track_w * 0.5, SB_TRACK_RGBA);
+        if let Some((_, track_h, thumb_y)) = sb_thumb_geom(edit_h as f32, snap, s) {
+            let ratio = (snap.visible_lines as f32 / snap.total_lines as f32).clamp(0.10, 1.0);
+            let thumb_h = (track_h * ratio).max(22.0 * s).min(track_h);
+            let tcol = if snap.sb_dragging || snap.sb_hover {
+                SB_THUMB_HOT_RGBA
+            } else {
+                SB_THUMB_RGBA
+            };
+            fill_px_rrect(
+                &mut sb_pm,
+                tx,
+                thumb_y,
+                track_w,
+                thumb_h,
+                track_w * 0.5,
+                tcol,
+            );
+        }
+        let _ = hdc;
+        blit_strip(hwnd, &sb_pm, cw - sb_w, 0);
+    }
+
+    // 2. Paint slim bottom status strip
+    if let Some(mut bar_pm) = tiny_skia::Pixmap::new(cw as u32, bar_h as u32) {
+        bar_pm.fill(tiny_skia::Color::from_rgba8(BAR_BG.0, BAR_BG.1, BAR_BG.2, 255));
+        fill_px_rect(&mut bar_pm, 0.0, 0.0, cw as f32, 1.0, BAR_HAIRLINE);
+
+        let (dot_col, label, frac) = if snap.active_cmds > 0 {
+            (MINT_RGBA, "Running...".to_string(), None)
+        } else if snap.user_focused {
+            (
+                MINT_RGBA,
+                "Paused (focused) \u{2014} click outside to auto-hide".to_string(),
+                None,
+            )
+        } else if let Some(deadline) = snap.hide_deadline {
+            let rem_ms = deadline
+                .saturating_duration_since(Instant::now())
+                .as_millis() as f32;
+            let f = (rem_ms / HIDE_DELAY_MS as f32).clamp(0.0, 1.0);
+            let secs = (rem_ms / 1000.0).ceil().clamp(1.0, 2.0) as u32;
+            (
+                GREY_RGBA,
+                format!("Hiding in {}s \u{00B7} Click window to keep open", secs),
+                Some(f),
+            )
+        } else {
+            (
+                GREY_RGBA,
+                "Click window to keep open".to_string(),
+                None,
+            )
+        };
+
+        if let Some(f) = frac {
+            fill_px_rect(
+                &mut bar_pm,
+                0.0,
+                0.0,
+                (cw as f32) * f,
+                2.0,
+                (126, 226, 184, 185),
+            );
+        }
+
+        let dot_d = 6.0 * s;
+        let dx = 12.0 * s;
+        let dy = (bar_h as f32 - dot_d) * 0.5;
+        fill_px_rrect(&mut bar_pm, dx, dy, dot_d, dot_d, dot_d * 0.5, dot_col);
+        let px = 11.5 * s;
+        let base_y = bar_h as f32 * 0.5 + 4.0 * s;
+        draw_ui_text(
+            &mut bar_pm,
+            &st.ui_font,
+            &mut st.glyph_cache,
+            1,
+            px,
+            dx + dot_d + 8.0 * s,
+            base_y,
+            &label,
+            TEXT_MUTED_RGBA,
+        );
+        blit_strip(hwnd, &bar_pm, 0, ch - bar_h);
+    }
+}
+
+unsafe fn scroll_edit_to_y(hwnd: HWND, st: &WindowState, my: f32) {
+    let mut rc = RECT {
+        left: 0,
+        top: 0,
+        right: 0,
+        bottom: 0,
+    };
+    GetClientRect(hwnd, &mut rc);
+    let bar_h = STATUS_H_PX.load(Ordering::Relaxed).max(20);
+    let edit_h = (rc.bottom - rc.top - bar_h).max(1);
+    let (total, first, visible) = query_scroll_metrics(st.edit, edit_h, st.scale);
+    if total <= visible {
+        return;
+    }
+    let ty = 4.0 * st.scale;
+    let th = (edit_h as f32 - 8.0 * st.scale).max(12.0);
+    let ratio = (visible as f32 / total as f32).clamp(0.10, 1.0);
+    let thumb_h = (th * ratio).max(22.0 * st.scale).min(th);
+    let movable = (th - thumb_h).max(1.0);
+    let frac = ((my - st.sb_drag_offset_y - ty) / movable).clamp(0.0, 1.0);
+    let target_line = (frac * (total - visible) as f32).round() as i32;
+    let delta = target_line - first;
+    if delta != 0 {
+        SendMessageW(st.edit, EM_LINESCROLL, 0, delta as LPARAM);
+    }
+    // Also support pixel scroll fallback for RichEdit
+    let mut pt = POINT { x: 0, y: 0 };
+    if st.is_richedit && SendMessageW(st.edit, EM_GETSCROLLPOS, 0, &mut pt as *mut _ as LPARAM) != 0 {
+        let _ = SendMessageW(st.edit, EM_SETSCROLLPOS, 0, &pt as *const _ as LPARAM);
     }
 }
 
@@ -405,6 +950,7 @@ unsafe extern "system" fn console_wndproc(
             }
             0
         }
+        WM_ERASEBKGND => 1,
         WM_SIZE => {
             let edit = EDIT_HWND.load(Ordering::Relaxed) as HWND;
             if !edit.is_null() {
@@ -415,20 +961,124 @@ unsafe extern "system" fn console_wndproc(
                     bottom: 0,
                 };
                 GetClientRect(hwnd, &mut rc);
-                MoveWindow(
-                    edit,
-                    0,
-                    0,
-                    (rc.right - rc.left).max(1),
-                    (rc.bottom - rc.top).max(1),
-                    1,
-                );
+                let cw = (rc.right - rc.left).max(1);
+                let ch = (rc.bottom - rc.top).max(1);
+                let bar_h = STATUS_H_PX.load(Ordering::Relaxed).max(20);
+                let sb_w = SB_W_PX.load(Ordering::Relaxed).max(8);
+                MoveWindow(edit, 0, 0, (cw - sb_w).max(1), (ch - bar_h).max(1), 1);
+            }
+            InvalidateRect(hwnd, std::ptr::null(), 0);
+            0
+        }
+        WM_PAINT => {
+            let mut ps: PAINTSTRUCT = std::mem::zeroed();
+            let hdc = BeginPaint(hwnd, &mut ps);
+            if let Ok(mut g) = win_state().lock() {
+                if let Some(st) = g.as_mut() {
+                    paint_chrome(hwnd, st, hdc);
+                }
+            }
+            EndPaint(hwnd, &ps);
+            0
+        }
+        WM_LBUTTONDOWN => {
+            let x = (lparam & 0xFFFF) as i16 as f32;
+            let y = ((lparam >> 16) & 0xFFFF) as i16 as f32;
+            let mut rc = RECT {
+                left: 0,
+                top: 0,
+                right: 0,
+                bottom: 0,
+            };
+            GetClientRect(hwnd, &mut rc);
+            let sb_w = SB_W_PX.load(Ordering::Relaxed).max(8) as f32;
+            let bar_h = STATUS_H_PX.load(Ordering::Relaxed).max(20) as f32;
+            let edit_h = (rc.bottom - rc.top) as f32 - bar_h;
+            if x >= (rc.right - rc.left) as f32 - sb_w - 2.0 && y <= edit_h {
+                SetCapture(hwnd);
+                if let Ok(mut g) = win_state().lock() {
+                    if let Some(st) = g.as_mut() {
+                        st.sb_dragging = true;
+                        let (total, first, visible) =
+                            query_scroll_metrics(st.edit, edit_h as i32, st.scale);
+                        let snap = ChromeSnap {
+                            active_cmds: st.active_cmds,
+                            user_focused: st.user_focused,
+                            hide_deadline: st.hide_deadline,
+                            total_lines: total,
+                            first_visible_line: first,
+                            visible_lines: visible,
+                            sb_hover: true,
+                            sb_dragging: true,
+                        };
+                        if let Some((_, th, thumb_y)) = sb_thumb_geom(edit_h, snap, st.scale) {
+                            let ratio = (visible as f32 / total as f32).clamp(0.10, 1.0);
+                            let thumb_h = (th * ratio).max(22.0 * st.scale).min(th);
+                            if y >= thumb_y && y <= thumb_y + thumb_h {
+                                st.sb_drag_offset_y = y - thumb_y;
+                            } else {
+                                st.sb_drag_offset_y = thumb_h * 0.5;
+                                scroll_edit_to_y(hwnd, st, y);
+                            }
+                        }
+                    }
+                }
+                InvalidateRect(hwnd, std::ptr::null(), 0);
+            }
+            0
+        }
+        WM_MOUSEMOVE => {
+            let x = (lparam & 0xFFFF) as i16 as f32;
+            let y = ((lparam >> 16) & 0xFFFF) as i16 as f32;
+            let mut rc = RECT {
+                left: 0,
+                top: 0,
+                right: 0,
+                bottom: 0,
+            };
+            GetClientRect(hwnd, &mut rc);
+            let sb_w = SB_W_PX.load(Ordering::Relaxed).max(8) as f32;
+            let over_sb = x >= (rc.right - rc.left) as f32 - sb_w - 2.0;
+            let mut dirty = false;
+            if let Ok(mut g) = win_state().lock() {
+                if let Some(st) = g.as_mut() {
+                    if st.sb_dragging {
+                        scroll_edit_to_y(hwnd, st, y);
+                        dirty = true;
+                    } else if st.sb_hover != over_sb {
+                        st.sb_hover = over_sb;
+                        dirty = true;
+                    }
+                }
+            }
+            if dirty {
+                InvalidateRect(hwnd, std::ptr::null(), 0);
+            }
+            0
+        }
+        WM_LBUTTONUP => {
+            ReleaseCapture();
+            if let Ok(mut g) = win_state().lock() {
+                if let Some(st) = g.as_mut() {
+                    st.sb_dragging = false;
+                }
+            }
+            InvalidateRect(hwnd, std::ptr::null(), 0);
+            0
+        }
+        WM_MOUSEWHEEL => {
+            let delta = ((wparam >> 16) & 0xFFFF) as i16;
+            let lines = -(delta as i32) / 40;
+            let edit = EDIT_HWND.load(Ordering::Relaxed) as HWND;
+            if !edit.is_null() && lines != 0 {
+                SendMessageW(edit, EM_LINESCROLL, 0, lines as LPARAM);
+                InvalidateRect(hwnd, std::ptr::null(), 0);
             }
             0
         }
         WM_CTLCOLORSTATIC | WM_CTLCOLOREDIT => {
             let hdc = wparam as HDC;
-            SetTextColor(hdc, FG_COLORREF);
+            SetTextColor(hdc, OUT_COLORREF);
             SetBkColor(hdc, BG_COLORREF);
             return BG_BRUSH.load(Ordering::Relaxed) as LRESULT;
         }
@@ -444,7 +1094,12 @@ unsafe extern "system" fn console_wndproc(
                     }
                 }
             }
+            InvalidateRect(hwnd, std::ptr::null(), 0);
             DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
+        WM_TIMER if wparam == TIMER_TICK_ID => {
+            InvalidateRect(hwnd, std::ptr::null(), 0);
+            0
         }
         WM_TIMER if wparam == TIMER_HIDE_ID => {
             if let Ok(mut g) = win_state().lock() {
@@ -482,6 +1137,12 @@ unsafe extern "system" fn console_wndproc(
                     if !st.bg_brush.is_null() {
                         DeleteObject(st.bg_brush as _);
                     }
+                    if !st.icon_big.is_null() {
+                        windows_sys::Win32::UI::WindowsAndMessaging::DestroyIcon(st.icon_big);
+                    }
+                    if !st.icon_small.is_null() {
+                        windows_sys::Win32::UI::WindowsAndMessaging::DestroyIcon(st.icon_small);
+                    }
                 }
             }
             0
@@ -493,6 +1154,11 @@ unsafe extern "system" fn console_wndproc(
 fn run_window_thread() {
     unsafe {
         let hinst = GetModuleHandleW(std::ptr::null());
+        // Load RichEdit library so semantic per-run colors work natively.
+        let re_dll = LoadLibraryW(wide("msftedit.dll").as_ptr());
+        let icon_big = crate::ui::load_icon_from_ico_bytes(ICON_ICO_BYTES, 48);
+        let icon_small = crate::ui::load_icon_from_ico_bytes(ICON_ICO_BYTES, 16);
+
         let cls = wide("AgentToPCConsoleView");
         let wc = WNDCLASSW {
             style: 0,
@@ -500,7 +1166,7 @@ fn run_window_thread() {
             cbClsExtra: 0,
             cbWndExtra: 0,
             hInstance: hinst,
-            hIcon: std::ptr::null_mut(),
+            hIcon: icon_big,
             hCursor: LoadCursorW(std::ptr::null_mut(), IDC_ARROW),
             hbrBackground: CreateSolidBrush(BG_COLORREF),
             lpszMenuName: std::ptr::null(),
@@ -530,6 +1196,12 @@ fn run_window_thread() {
         if hwnd.is_null() {
             return;
         }
+        if !icon_big.is_null() {
+            SendMessageW(hwnd, WM_SETICON, ICON_BIG, icon_big as LPARAM);
+        }
+        if !icon_small.is_null() {
+            SendMessageW(hwnd, WM_SETICON, ICON_SMALL, icon_small as LPARAM);
+        }
 
         // Enable dark title bar on Windows 10/11
         let dark: i32 = 1;
@@ -542,6 +1214,11 @@ fn run_window_thread() {
 
         let dpi = GetDpiForWindow(hwnd);
         let scale = if dpi > 0 { dpi as f32 / 96.0 } else { 1.0 };
+        let status_h = (28.0 * scale).round() as i32;
+        let sb_w = (12.0 * scale).round() as i32;
+        STATUS_H_PX.store(status_h, Ordering::Relaxed);
+        SB_W_PX.store(sb_w, Ordering::Relaxed);
+
         let font_h = -(15.0 * scale).round() as i32;
         let font_name = wide("Consolas");
         let font = CreateFontW(
@@ -549,7 +1226,7 @@ fn run_window_thread() {
             0,
             0,
             0,
-            400, // FW_NORMAL
+            400,
             0,
             0,
             0,
@@ -561,11 +1238,14 @@ fn run_window_thread() {
             font_name.as_ptr(),
         );
 
+        let is_richedit = !re_dll.is_null();
+        let edit_cls = wide(if is_richedit { "RICHEDIT50W" } else { "EDIT" });
+        // Intentionally NO WS_VSCROLL so no classic white Win32 scrollbar ever appears.
         let edit = CreateWindowExW(
             0,
-            wide("EDIT").as_ptr(),
+            edit_cls.as_ptr(),
             wide("").as_ptr(),
-            WS_CHILD | WS_VISIBLE | WS_VSCROLL | ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL,
+            WS_CHILD | WS_VISIBLE | ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL,
             0,
             0,
             740,
@@ -580,7 +1260,11 @@ fn run_window_thread() {
                 SendMessageW(edit, WM_SETFONT, font as WPARAM, 1);
             }
             SendMessageW(edit, EM_SETLIMITTEXT, 512 * 1024, 0);
-            let pad = (10.0 * scale).round() as isize;
+            if is_richedit {
+                SendMessageW(edit, EM_SETBKGNDCOLOR, 0, BG_COLORREF as LPARAM);
+                set_sel_color(edit, OUT_COLORREF);
+            }
+            let pad = (12.0 * scale).round() as isize;
             SendMessageW(edit, EM_SETMARGINS, EC_LEFTMARGIN | EC_RIGHTMARGIN, (pad << 16) | pad);
         }
 
@@ -595,28 +1279,46 @@ fn run_window_thread() {
             edit,
             0,
             0,
-            (rc.right - rc.left).max(1),
-            (rc.bottom - rc.top).max(1),
+            (rc.right - rc.left - sb_w).max(1),
+            (rc.bottom - rc.top - status_h).max(1),
             1,
         );
+
+        let font_opts = fontdue::FontSettings {
+            scale: 20.0,
+            ..fontdue::FontSettings::default()
+        };
+        let ui_font = fontdue::Font::from_bytes(crate::ui::FONT_BODY_BYTES, font_opts)
+            .expect("bundled Inter font");
 
         let bg_brush = CreateSolidBrush(BG_COLORREF);
         BG_BRUSH.store(bg_brush as isize, Ordering::Relaxed);
         EDIT_HWND.store(edit as isize, Ordering::Relaxed);
         *win_state().lock().unwrap() = Some(WindowState {
             edit,
+            is_richedit,
             bg_brush,
             font,
-            buffer: String::with_capacity(16 * 1024),
+            icon_big,
+            icon_small,
+            ui_font,
+            glyph_cache: std::collections::HashMap::new(),
+            total_utf16_len: 0,
+            has_commands: false,
             active_cmds: 0,
             user_focused: false,
             timer_on: false,
+            tick_on: false,
+            hide_deadline: None,
+            sb_hover: false,
+            sb_dragging: false,
+            sb_drag_offset_y: 0.0,
+            scale,
         });
 
         if let Some(s) = SHARED.get() {
             *s.hwnd.lock().unwrap() = hwnd as isize;
         }
-        // Drain any events queued while the window was being created.
         flush_events(hwnd);
 
         let mut msg: MSG = std::mem::zeroed();
