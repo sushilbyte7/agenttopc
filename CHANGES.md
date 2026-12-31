@@ -1,5 +1,9 @@
 # Changelog
 
+## 2.0.1
+## Bug fixes
+- Visible mode command window now always appears above your active window instead of opening behind it, without stealing focus
+
 ## 2.0.0
 ## New features
 - First-run setup guide: a short three-step walkthrough on first launch, reopenable anytime from the General page
