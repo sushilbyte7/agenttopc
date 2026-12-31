@@ -5,6 +5,7 @@ use crate::state::{
     WM_APP_REFRESH, WM_APP_SHOW_UPDATE,
 };
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 use std::fs;
 use std::os::windows::process::CommandExt;
 use std::path::PathBuf;
@@ -22,11 +23,105 @@ const DEFAULT_RELEASES_PAGE: &str = "https://github.com/sushilbyte7/agenttopc/re
 const BUNDLED_CHANGES_MD: &str = include_str!("../CHANGES.md");
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const ASSET_NAME: &str = "AgentToPC.exe";
+const CHECKSUMS_ASSET_NAME: &str = "SHA256SUMS.txt";
+const MAX_CHECKSUMS_BYTES: usize = 64 * 1024;
 
 pub fn is_allowed_download_url(url: &str) -> bool {
     let trimmed = url.trim();
     trimmed.starts_with(ALLOWED_DOWNLOAD_PREFIX)
         && !trimmed.chars().any(|c| c.is_whitespace() || c.is_control())
+}
+
+pub fn same_release_dir(a: &str, b: &str) -> bool {
+    match (a.trim().rsplit_once('/'), b.trim().rsplit_once('/')) {
+        (Some((dir_a, file_a)), Some((dir_b, file_b))) => {
+            !file_a.is_empty() && !file_b.is_empty() && dir_a == dir_b
+        }
+        _ => false,
+    }
+}
+
+pub fn sha256_hex(bytes: &[u8]) -> String {
+    let digest = Sha256::digest(bytes);
+    let mut out = String::with_capacity(64);
+    for b in digest {
+        use std::fmt::Write;
+        let _ = write!(&mut out, "{:02x}", b);
+    }
+    out
+}
+
+/// Parses a standard SHA256SUMS.txt (`<64-hex>  <filename>` per line) and returns
+/// the lowercase SHA-256 hex digest for `asset_name`.
+pub fn parse_sha256_for_asset(sums_text: &str, asset_name: &str) -> Result<String, String> {
+    let text = sums_text.strip_prefix('\u{feff}').unwrap_or(sums_text);
+    let mut matched: Option<String> = None;
+    let mut line_count = 0usize;
+
+    for raw in text.lines() {
+        let line = raw.trim_end_matches('\r');
+        if line.trim().is_empty() {
+            continue;
+        }
+        line_count += 1;
+        // Standard GNU sha256sum format: 64 hex chars, two spaces, filename
+        let Some((hash_part, file_part)) = line.split_once("  ") else {
+            return Err("Checksums file is malformed.".to_string());
+        };
+        if hash_part.len() != 64 || !hash_part.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err("Checksums file contains an invalid SHA-256 hash.".to_string());
+        }
+        if file_part.is_empty()
+            || file_part.contains(['/', '\\'])
+            || file_part.chars().any(|c| c.is_whitespace() || c.is_control())
+        {
+            return Err("Checksums file contains an invalid filename.".to_string());
+        }
+        if file_part == asset_name {
+            let norm = hash_part.to_ascii_lowercase();
+            if matched.is_some() {
+                return Err(format!(
+                    "Checksums file has duplicate entries for {}.",
+                    asset_name
+                ));
+            }
+            matched = Some(norm);
+        }
+    }
+
+    if line_count == 0 {
+        return Err("Checksums file is empty.".to_string());
+    }
+    matched.ok_or_else(|| format!("Checksums file is missing an entry for {}.", asset_name))
+}
+
+/// Validates downloaded payload bytes against minimum size, expected GitHub asset size,
+/// Windows PE "MZ" header, and SHA-256 entry from the release's SHA256SUMS.txt.
+pub fn verify_asset_bytes(
+    bytes: &[u8],
+    expected_size: u64,
+    sums_text: &str,
+    asset_name: &str,
+) -> Result<(), String> {
+    if bytes.len() < 1024 {
+        return Err("Downloaded file is too small or empty.".to_string());
+    }
+    if expected_size > 0 && bytes.len() as u64 != expected_size {
+        return Err(format!(
+            "Size mismatch: got {} bytes, expected {} bytes.",
+            bytes.len(),
+            expected_size
+        ));
+    }
+    if !(bytes[0] == b'M' && bytes[1] == b'Z') {
+        return Err("Downloaded file is not a valid Windows executable.".to_string());
+    }
+    let expected_hash = parse_sha256_for_asset(sums_text, asset_name)?;
+    let actual_hash = sha256_hex(bytes);
+    if actual_hash != expected_hash {
+        return Err("SHA-256 checksum mismatch. Update aborted.".to_string());
+    }
+    Ok(())
 }
 
 pub fn cleanup_old_exe() {
@@ -130,11 +225,27 @@ fn fetch_latest_release() -> Result<Option<UpdateInfo>, String> {
     if !is_allowed_download_url(&download_url) {
         return Err("Update failed: untrusted download URL.".to_string());
     }
+    let checksums_url = assets
+        .iter()
+        .find(|a| {
+            a.get("name")
+                .and_then(|n| n.as_str())
+                .map(|n| n.eq_ignore_ascii_case(CHECKSUMS_ASSET_NAME))
+                .unwrap_or(false)
+        })
+        .and_then(|a| a.get("browser_download_url").and_then(|x| x.as_str()))
+        .map(|s| s.to_string());
+    if let Some(ref c_url) = checksums_url {
+        if !is_allowed_download_url(c_url) || !same_release_dir(&download_url, c_url) {
+            return Err("Update failed: untrusted checksums URL.".to_string());
+        }
+    }
     let size = asset.get("size").and_then(|x| x.as_u64()).unwrap_or(0);
     Ok(Some(UpdateInfo {
         version: ver_clean,
         html_url,
         download_url,
+        checksums_url,
         size,
         published_at,
         body,
@@ -511,8 +622,36 @@ pub fn start_update_scheduler(state: Arc<AppState>) {
     });
 }
 
-/// Downloads, size-verifies, replaces running EXE via `.old` rename, relaunches, and exits.
-/// On any failure, keeps old EXE running with a clear error message and leaves no broken state.
+fn fetch_checksums(url: &str) -> Result<String, String> {
+    if !is_allowed_download_url(url) {
+        return Err("Update blocked: untrusted checksums address.".to_string());
+    }
+    let ua = format!("{}/{}", APP_NAME.replace(' ', ""), VERSION);
+    let out = Command::new("curl.exe")
+        .args([
+            "-sSL",
+            "--fail",
+            "--max-time",
+            "20",
+            "-A",
+            &ua,
+            url,
+        ])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .map_err(|e| format!("Could not download checksums file: {}", e))?;
+    if !out.status.success() {
+        return Err("Could not download checksums file (network or release error).".to_string());
+    }
+    if out.stdout.len() > MAX_CHECKSUMS_BYTES {
+        return Err("Checksums file is unexpectedly large.".to_string());
+    }
+    String::from_utf8(out.stdout).map_err(|_| "Checksums file is not valid UTF-8.".to_string())
+}
+
+/// Downloads, checksum-verifies, replaces running EXE via `.old` rename, relaunches, and exits.
+/// On any failure, deletes the temp download, keeps old EXE running with a clear error message,
+/// and leaves no broken state.
 pub fn download_and_install_async(state: Arc<AppState>) {
     let info = match state.available_update.lock().unwrap().clone() {
         Some(i) => i,
@@ -532,19 +671,46 @@ pub fn download_and_install_async(state: Arc<AppState>) {
     state.notify_ui(WM_APP_REFRESH);
 
     thread::spawn(move || {
-        if !is_allowed_download_url(&info.download_url) {
-            let msg = "Update blocked: untrusted download address".to_string();
-            state.log(msg.clone());
+        let abort_early = |msg: String| {
+            state.log(format!("Update aborted — {}", msg));
             *state.update_status.lock().unwrap() = UpdateStatus::Error(msg);
             state.notify_ui(WM_APP_REFRESH);
+        };
+        if !is_allowed_download_url(&info.download_url) {
+            abort_early("Update blocked: untrusted download address.".to_string());
+            return;
+        }
+        let checksums_url = match info.checksums_url.as_deref() {
+            Some(u) => u,
+            None => {
+                abort_early(format!(
+                    "Release {} is missing {}. Cannot verify update.",
+                    info.version, CHECKSUMS_ASSET_NAME
+                ));
+                return;
+            }
+        };
+        if !is_allowed_download_url(checksums_url)
+            || !same_release_dir(&info.download_url, checksums_url)
+        {
+            abort_early("Update blocked: untrusted checksums address.".to_string());
+            return;
+        }
+        let sums_text = match fetch_checksums(checksums_url) {
+            Ok(t) => t,
+            Err(e) => {
+                abort_early(e);
+                return;
+            }
+        };
+        if let Err(e) = parse_sha256_for_asset(&sums_text, ASSET_NAME) {
+            abort_early(e);
             return;
         }
         let exe = match std::env::current_exe() {
             Ok(p) => p,
             Err(e) => {
-                *state.update_status.lock().unwrap() =
-                    UpdateStatus::Error(format!("Cannot locate running EXE: {}", e));
-                state.notify_ui(WM_APP_REFRESH);
+                abort_early(format!("Cannot locate running EXE: {}", e));
                 return;
             }
         };
@@ -610,25 +776,15 @@ pub fn download_and_install_async(state: Arc<AppState>) {
             return;
         }
 
-        let got_size = fs::metadata(&temp_path).map(|m| m.len()).unwrap_or(0);
-        if got_size < 1024 {
-            fail("Downloaded file is too small or empty.".to_string());
-            return;
-        }
-        if info.size > 0 && got_size != info.size {
-            fail(format!(
-                "Size mismatch: got {} bytes, expected {} bytes.",
-                got_size, info.size
-            ));
-            return;
-        }
-        // Verify PE "MZ" header so an HTML error page can never replace the EXE
-        let mut is_pe = false;
-        if let Ok(bytes) = fs::read(&temp_path) {
-            is_pe = bytes.len() >= 2 && bytes[0] == b'M' && bytes[1] == b'Z';
-        }
-        if !is_pe {
-            fail("Downloaded file is not a valid Windows executable.".to_string());
+        let bytes = match fs::read(&temp_path) {
+            Ok(b) => b,
+            Err(e) => {
+                fail(format!("Could not read downloaded file: {}", e));
+                return;
+            }
+        };
+        if let Err(msg) = verify_asset_bytes(&bytes, info.size, &sums_text, ASSET_NAME) {
+            fail(msg);
             return;
         }
 
@@ -756,5 +912,119 @@ https://github.com/example/compare/v1...v2
         ] {
             assert!(!is_allowed_download_url(bad), "should refuse {}", bad);
         }
+    }
+
+    fn make_fake_pe(len: usize) -> Vec<u8> {
+        let mut buf = vec![0x90u8; len];
+        buf[0] = b'M';
+        buf[1] = b'Z';
+        buf
+    }
+
+    #[test]
+    fn sha256_hex_matches_known_vector() {
+        assert_eq!(
+            sha256_hex(b"abc"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+    }
+
+    #[test]
+    fn verify_asset_bytes_passes_for_matching_hash() {
+        let payload = make_fake_pe(2048);
+        let hash = sha256_hex(&payload);
+        let sums = format!(
+            "{}  AgentToPC-Setup.exe\n{}  AgentToPC.exe\n",
+            "0".repeat(64),
+            hash
+        );
+        assert!(verify_asset_bytes(&payload, payload.len() as u64, &sums, ASSET_NAME).is_ok());
+    }
+
+    #[test]
+    fn verify_asset_bytes_rejects_wrong_hash_and_single_byte_tamper() {
+        let payload = make_fake_pe(2048);
+        let hash = sha256_hex(&payload);
+        let sums = format!("{}  AgentToPC.exe\n", hash);
+
+        let mut tampered = payload.clone();
+        tampered[512] ^= 0x01;
+        let err = verify_asset_bytes(&tampered, tampered.len() as u64, &sums, ASSET_NAME)
+            .unwrap_err();
+        assert!(err.contains("SHA-256 checksum mismatch"), "got: {}", err);
+
+        let wrong_sums = format!("{}  AgentToPC.exe\n", "a".repeat(64));
+        let err2 = verify_asset_bytes(&payload, payload.len() as u64, &wrong_sums, ASSET_NAME)
+            .unwrap_err();
+        assert!(err2.contains("SHA-256 checksum mismatch"), "got: {}", err2);
+    }
+
+    #[test]
+    fn parse_sha256_rejects_missing_malformed_and_duplicate_entries() {
+        let good_hash = "a".repeat(64);
+        assert!(parse_sha256_for_asset(&format!("{}  AgentToPC-Setup.exe\n", good_hash), ASSET_NAME)
+            .unwrap_err()
+            .contains("missing"));
+        assert!(parse_sha256_for_asset("", ASSET_NAME).is_err());
+        assert!(parse_sha256_for_asset("   \n\r\n", ASSET_NAME).is_err());
+        assert!(parse_sha256_for_asset(&format!("{} AgentToPC.exe\n", good_hash), ASSET_NAME).is_err());
+        assert!(parse_sha256_for_asset("not-a-hash  AgentToPC.exe\n", ASSET_NAME).is_err());
+        assert!(parse_sha256_for_asset(&format!("{}  ../AgentToPC.exe\n", good_hash), ASSET_NAME).is_err());
+        let dup = format!("{}  AgentToPC.exe\n{}  AgentToPC.exe\n", good_hash, "b".repeat(64));
+        assert!(parse_sha256_for_asset(&dup, ASSET_NAME)
+            .unwrap_err()
+            .contains("duplicate"));
+    }
+
+    #[test]
+    fn parse_sha256_handles_bom_crlf_and_uppercase_hex() {
+        let payload = make_fake_pe(2048);
+        let upper = sha256_hex(&payload).to_ascii_uppercase();
+        let sums = format!("\u{feff}{}  AgentToPC.exe\r\n", upper);
+        assert!(verify_asset_bytes(&payload, payload.len() as u64, &sums, ASSET_NAME).is_ok());
+    }
+
+    #[test]
+    fn same_release_dir_enforces_matching_release_tag() {
+        assert!(same_release_dir(
+            "https://github.com/sushilbyte7/agenttopc/releases/download/v1.4.1/AgentToPC.exe",
+            "https://github.com/sushilbyte7/agenttopc/releases/download/v1.4.1/SHA256SUMS.txt"
+        ));
+        assert!(!same_release_dir(
+            "https://github.com/sushilbyte7/agenttopc/releases/download/v1.4.1/AgentToPC.exe",
+            "https://github.com/sushilbyte7/agenttopc/releases/download/v1.4.0/SHA256SUMS.txt"
+        ));
+        assert!(!same_release_dir(
+            "https://github.com/sushilbyte7/agenttopc/releases/download/v1.4.1/AgentToPC.exe",
+            "https://github.com/sushilbyte7/agenttopc/releases/download/v1.4.1/"
+        ));
+    }
+
+    #[test]
+    fn tampered_temp_file_is_rejected_and_original_preserved() {
+        let dir = std::env::temp_dir().join(format!(
+            "agenttopc_sha_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::create_dir_all(&dir);
+        let old_exe = dir.join("AgentToPC.exe");
+        let tmp_exe = dir.join("AgentToPC.exe.update.tmp");
+        let old_bytes = make_fake_pe(1500);
+        fs::write(&old_exe, &old_bytes).unwrap();
+
+        let new_bytes = make_fake_pe(2048);
+        let sums = format!("{}  AgentToPC.exe\n", sha256_hex(&new_bytes));
+        let mut tampered = new_bytes.clone();
+        tampered[1024] ^= 0x40;
+        fs::write(&tmp_exe, &tampered).unwrap();
+
+        let read_back = fs::read(&tmp_exe).unwrap();
+        let res = verify_asset_bytes(&read_back, new_bytes.len() as u64, &sums, ASSET_NAME);
+        assert!(res.is_err());
+        let _ = fs::remove_file(&tmp_exe);
+
+        assert!(!tmp_exe.exists());
+        assert_eq!(fs::read(&old_exe).unwrap(), old_bytes);
+        let _ = fs::remove_dir_all(&dir);
     }
 }

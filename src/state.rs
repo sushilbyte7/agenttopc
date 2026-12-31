@@ -76,6 +76,7 @@ pub struct UpdateInfo {
     pub version: String,
     pub html_url: String,
     pub download_url: String,
+    pub checksums_url: Option<String>,
     pub size: u64,
     pub published_at: String,
     pub body: String,
