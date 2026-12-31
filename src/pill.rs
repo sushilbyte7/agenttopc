@@ -1089,11 +1089,9 @@ fn render_notch(ctx: &mut PillCtx) -> Option<Pixmap> {
         .iter()
         .filter(|k| ctx.state.perm(k))
         .count();
-        let mode_name = if vis_on { "Visible" } else { "Stealth" };
         let summary = match on_cnt {
-            0 => format!("No permissions ON \u{00B7} {}", mode_name),
-            1 => format!("1 permission ON \u{00B7} {}", mode_name),
-            n => format!("{} permissions ON \u{00B7} {}", n, mode_name),
+            0 => "No permissions ON".to_string(),
+            n => format!("{} of 7 permissions ON", n),
         };
         let sum_px = 11.2 * s;
         draw_text(
@@ -1200,7 +1198,7 @@ fn render_tooltip_overlay(ctx: &mut PillCtx, surf_w: i32, surf_h: i32) -> Option
                 bx + body_w - 94.0 * s + btn_d * 0.5,
             ),
             Some(HitId::StopBtn) => (
-                "Stop & turn permissions off (keeps code)",
+                "Stop & clear permissions (keeps code)",
                 bx + body_w - 62.0 * s + btn_d * 0.5,
             ),
             Some(HitId::ChevronBtn) if !ctx.expanded => ("Options", bx + body_w - 22.0 * s),
@@ -1211,7 +1209,7 @@ fn render_tooltip_overlay(ctx: &mut PillCtx, surf_w: i32, surf_h: i32) -> Option
     let fpx = 11.0 * s;
     let tw = (measure_text(&ctx.fonts, &mut ctx.glyph_cache, 1, fpx, label) + 18.0 * s).ceil();
     let th = (22.0 * s).ceil();
-    let tx = (anchor_cx - tw * 0.5).clamp(6.0 * s, (surf_w as f32 - tw - 6.0 * s).max(6.0 * s));
+    let tx = (anchor_cx - tw * 0.5).clamp(8.0 * s, (surf_w as f32 - tw - 8.0 * s).max(8.0 * s));
     let ty = (ctx.body_h + 5.0 * s).min((surf_h as f32 - th - 1.0).max(0.0));
     let mut tpm = Pixmap::new(tw as u32, th as u32)?;
     fill_rrect(&mut tpm, 0.0, 0.0, tw, th, 7.0 * s, (22, 24, 28, 248));
@@ -1542,7 +1540,7 @@ fn handle_click(hwnd: HWND, ctx: &mut PillCtx, id: HitId) {
         }
         HitId::StopBtn => {
             // Notch red Stop turns all permissions OFF and stops the server WITHOUT rotating pairing code.
-            ctx.state.stop_without_rotate("top notch stop");
+            ctx.state.stop_without_rotate("top notch");
         }
         HitId::PanelOpenDash => {
             let dash = *ctx.state.ui_hwnd.lock().unwrap();

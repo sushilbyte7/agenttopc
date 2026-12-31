@@ -60,6 +60,11 @@ const EM_GETLINECOUNT: u32 = 0x00BA;
 const EM_GETFIRSTVISIBLELINE: u32 = 0x00CE;
 const EM_LINESCROLL: u32 = 0x00B6;
 const EM_GETTEXTLENGTH: u32 = 0x000E;
+const WM_GETTEXT: u32 = 0x000D;
+const WM_SETFOCUS: u32 = 0x0007;
+const WM_KEYUP: u32 = 0x0101;
+const WM_KEYDOWN: u32 = 0x0100;
+const GWLP_WNDPROC: i32 = -4;
 const EM_EXSETSEL: u32 = 0x0437;
 const EM_SETBKGNDCOLOR: u32 = 0x0443;
 const EM_SETCHARFORMAT: u32 = 0x0444;
@@ -124,6 +129,16 @@ extern "system" {
     fn CreateSolidBrush(color: u32) -> HBRUSH;
     fn SetTextColor(hdc: HDC, color: u32) -> u32;
     fn SetBkColor(hdc: HDC, color: u32) -> u32;
+    fn HideCaret(hwnd: HWND) -> i32;
+    fn SetWindowLongPtrW(hwnd: HWND, index: i32, new_long: isize) -> isize;
+    fn CallWindowProcW(prev: isize, hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT;
+    fn OpenClipboard(hwnd: HWND) -> i32;
+    fn EmptyClipboard() -> i32;
+    fn CloseClipboard() -> i32;
+    fn SetClipboardData(format: u32, mem: isize) -> isize;
+    fn GlobalAlloc(flags: u32, bytes: usize) -> isize;
+    fn GlobalLock(mem: isize) -> *mut c_void;
+    fn GlobalUnlock(mem: isize) -> i32;
     fn CreateFontW(
         c_height: i32,
         c_width: i32,
@@ -397,13 +412,71 @@ struct WindowState {
     sb_hover: bool,
     sb_dragging: bool,
     sb_drag_offset_y: f32,
+    copy_hover: bool,
+    copy_rect: (f32, f32, f32, f32),
+    copied_at: Option<Instant>,
     scale: f32,
 }
 
 static BG_BRUSH: AtomicIsize = AtomicIsize::new(0);
 static EDIT_HWND: AtomicIsize = AtomicIsize::new(0);
+static ORIG_EDIT_WNDPROC: AtomicIsize = AtomicIsize::new(0);
 static STATUS_H_PX: AtomicI32 = AtomicI32::new(28);
 static SB_W_PX: AtomicI32 = AtomicI32::new(12);
+
+unsafe extern "system" fn edit_subclass_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    let orig = ORIG_EDIT_WNDPROC.load(Ordering::Relaxed);
+    let res = if orig != 0 {
+        CallWindowProcW(orig, hwnd, msg, wparam, lparam)
+    } else {
+        DefWindowProcW(hwnd, msg, wparam, lparam)
+    };
+    if matches!(
+        msg,
+        WM_SETFOCUS | WM_LBUTTONDOWN | WM_LBUTTONUP | WM_MOUSEMOVE | WM_KEYDOWN | WM_KEYUP
+    ) {
+        HideCaret(hwnd);
+    }
+    res
+}
+
+unsafe fn copy_edit_all_to_clipboard(edit: HWND) -> bool {
+    let len = SendMessageW(edit, EM_GETTEXTLENGTH, 0, 0).max(0) as usize;
+    if len == 0 {
+        return false;
+    }
+    let mut buf = vec![0u16; len + 2];
+    let got = SendMessageW(edit, WM_GETTEXT, buf.len(), buf.as_mut_ptr() as LPARAM).max(0) as usize;
+    if got == 0 {
+        return false;
+    }
+    buf.truncate(got);
+    buf.push(0);
+    let byte_len = buf.len() * 2;
+    let hmem = GlobalAlloc(0x0002 /* GMEM_MOVEABLE */, byte_len);
+    if hmem == 0 {
+        return false;
+    }
+    let ptr = GlobalLock(hmem) as *mut u16;
+    if ptr.is_null() {
+        return false;
+    }
+    std::ptr::copy_nonoverlapping(buf.as_ptr(), ptr, buf.len());
+    GlobalUnlock(hmem);
+    if OpenClipboard(std::ptr::null_mut()) != 0 {
+        EmptyClipboard();
+        SetClipboardData(13 /* CF_UNICODETEXT */, hmem);
+        CloseClipboard();
+        true
+    } else {
+        false
+    }
+}
 
 unsafe impl Send for WindowState {}
 
@@ -873,6 +946,60 @@ unsafe fn paint_chrome(hwnd: HWND, st: &mut WindowState, hdc: HDC) {
             &label,
             TEXT_MUTED_RGBA,
         );
+
+        // Quiet right-aligned Copy ghost link on bottom status strip
+        let copied = st
+            .copied_at
+            .map(|t| t.elapsed().as_secs_f32() < 1.6)
+            .unwrap_or(false);
+        let c_lbl = if copied { "Copied" } else { "Copy" };
+        let c_w = 50.0 * s;
+        let c_h = (bar_h as f32 - 6.0 * s).max(16.0);
+        let c_x = cw as f32 - c_w - 8.0 * s;
+        let c_y = (bar_h as f32 - c_h) * 0.5;
+        st.copy_rect = (c_x, (ch - bar_h) as f32 + c_y, c_w, c_h);
+        if st.copy_hover || copied {
+            fill_px_rrect(
+                &mut bar_pm,
+                c_x,
+                c_y,
+                c_w,
+                c_h,
+                5.0 * s,
+                if copied {
+                    (24, 46, 39, 220)
+                } else {
+                    (255, 255, 255, 22)
+                },
+            );
+        }
+        let mut tw = 0.0f32;
+        for ch_g in c_lbl.chars() {
+            let (m, _) = st
+                .glyph_cache
+                .entry((1, (px * 2.0).round() as u32, ch_g))
+                .or_insert_with(|| st.ui_font.rasterize(ch_g, px));
+            tw += m.advance_width;
+        }
+        let c_col = if copied {
+            MINT_RGBA
+        } else if st.copy_hover {
+            (255, 255, 255, 255)
+        } else {
+            TEXT_MUTED_RGBA
+        };
+        draw_ui_text(
+            &mut bar_pm,
+            &st.ui_font,
+            &mut st.glyph_cache,
+            1,
+            px,
+            c_x + (c_w - tw) * 0.5,
+            base_y,
+            c_lbl,
+            c_col,
+        );
+
         blit_strip(hwnd, &bar_pm, 0, ch - bar_h);
     }
 }
@@ -994,7 +1121,27 @@ unsafe extern "system" fn console_wndproc(
             let sb_w = SB_W_PX.load(Ordering::Relaxed).max(8) as f32;
             let bar_h = STATUS_H_PX.load(Ordering::Relaxed).max(20) as f32;
             let edit_h = (rc.bottom - rc.top) as f32 - bar_h;
-            if x >= (rc.right - rc.left) as f32 - sb_w - 2.0 && y <= edit_h {
+            let mut copy_clicked = false;
+            if y >= edit_h {
+                if let Ok(mut g) = win_state().lock() {
+                    if let Some(st) = g.as_mut() {
+                        let (cx, cy, cw_b, ch_b) = st.copy_rect;
+                        if x >= cx && x <= cx + cw_b && y >= cy && y <= cy + ch_b {
+                            if copy_edit_all_to_clipboard(st.edit) {
+                                st.copied_at = Some(Instant::now());
+                                if !st.tick_on {
+                                    SetTimer(hwnd, TIMER_TICK_ID, 120, None);
+                                    st.tick_on = true;
+                                }
+                                copy_clicked = true;
+                            }
+                        }
+                    }
+                }
+                if copy_clicked {
+                    InvalidateRect(hwnd, std::ptr::null(), 0);
+                }
+            } else if x >= (rc.right - rc.left) as f32 - sb_w - 2.0 && y <= edit_h {
                 SetCapture(hwnd);
                 if let Ok(mut g) = win_state().lock() {
                     if let Some(st) = g.as_mut() {
@@ -1042,6 +1189,12 @@ unsafe extern "system" fn console_wndproc(
             let mut dirty = false;
             if let Ok(mut g) = win_state().lock() {
                 if let Some(st) = g.as_mut() {
+                    let (cx, cy, cw_b, ch_b) = st.copy_rect;
+                    let over_copy = x >= cx && x <= cx + cw_b && y >= cy && y <= cy + ch_b;
+                    if st.copy_hover != over_copy {
+                        st.copy_hover = over_copy;
+                        dirty = true;
+                    }
                     if st.sb_dragging {
                         scroll_edit_to_y(hwnd, st, y);
                         dirty = true;
@@ -1089,6 +1242,7 @@ unsafe extern "system" fn console_wndproc(
                     st.user_focused = activated;
                     if activated {
                         set_hide_timer(hwnd, st, false);
+                        HideCaret(st.edit);
                     } else if st.active_cmds == 0 {
                         set_hide_timer(hwnd, st, true);
                     }
@@ -1098,6 +1252,20 @@ unsafe extern "system" fn console_wndproc(
             DefWindowProcW(hwnd, msg, wparam, lparam)
         }
         WM_TIMER if wparam == TIMER_TICK_ID => {
+            if let Ok(mut g) = win_state().lock() {
+                if let Some(st) = g.as_mut() {
+                    HideCaret(st.edit);
+                    if let Some(t) = st.copied_at {
+                        if t.elapsed().as_secs_f32() >= 1.6 {
+                            st.copied_at = None;
+                            if st.hide_deadline.is_none() && st.tick_on {
+                                KillTimer(hwnd, TIMER_TICK_ID);
+                                st.tick_on = false;
+                            }
+                        }
+                    }
+                }
+            }
             InvalidateRect(hwnd, std::ptr::null(), 0);
             0
         }
@@ -1266,6 +1434,9 @@ fn run_window_thread() {
             }
             let pad = (12.0 * scale).round() as isize;
             SendMessageW(edit, EM_SETMARGINS, EC_LEFTMARGIN | EC_RIGHTMARGIN, (pad << 16) | pad);
+            let prev = SetWindowLongPtrW(edit, GWLP_WNDPROC, edit_subclass_proc as *const () as isize);
+            ORIG_EDIT_WNDPROC.store(prev, Ordering::Relaxed);
+            HideCaret(edit);
         }
 
         let mut rc = RECT {
@@ -1313,6 +1484,9 @@ fn run_window_thread() {
             sb_hover: false,
             sb_dragging: false,
             sb_drag_offset_y: 0.0,
+            copy_hover: false,
+            copy_rect: (0.0, 0.0, 0.0, 0.0),
+            copied_at: None,
             scale,
         });
 

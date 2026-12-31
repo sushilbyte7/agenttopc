@@ -489,6 +489,8 @@ enum HitId {
     SetupModalBody,
     SetupGoPermissions,
     SetupConnect,
+    OpenConfigFolder,
+    DismissConfigWarn,
     PauseResume,
     ModeStealth,
     ModeVisible,
@@ -571,6 +573,7 @@ struct UiCtx {
     power_modal_open: bool,
     setup_modal_open: bool,
     whats_new_modal_open: bool,
+    config_warn_dismissed: bool,
     whats_new_scroll: f32,
     whats_new_max_scroll: f32,
     whats_new_rect: (f32, f32, f32, f32),
@@ -583,7 +586,6 @@ struct UiCtx {
     last_anim_tick: Instant,
     icon_big: HICON,
     icon_small: HICON,
-    icon_sidebar: HICON,
     icon_tray_on: HICON,
     icon_tray_off: HICON,
     tray_added: bool,
@@ -2027,12 +2029,37 @@ fn render_page_content(ctx: &mut UiCtx, cw: u32, ch: u32, s: f32, main_x_abs: f3
             y += 56.0 * s;
 
             // Surface warning if existing config file was damaged/truncated on load (preserved untouched).
-            if let Some(warn) = ctx.state.config_warning.lock().unwrap().clone() {
-                let wh = 34.0 * s;
-                render_card(&mut pm, pad_x, y, iw, wh, 10.0 * s, DANGER_ROW_BG, DANGER_OUTLINE);
-                let short_w = fit_path_ellipsis(&ctx.fonts, &mut ctx.glyph_cache, 1, FS_CAPTION * s, &warn, iw - 28.0 * s);
-                draw_text(&mut pm, &ctx.fonts, &mut ctx.glyph_cache, 1, FS_CAPTION * s, pad_x + 14.0 * s, y + 21.0 * s, &short_w, DANGER_TEXT, 0.0, None);
-                y += wh + 10.0 * s;
+            let mut warn_banner_h = 0.0_f32;
+            if !ctx.config_warn_dismissed {
+                if let Some(warn) = ctx.state.config_warning.lock().unwrap().clone() {
+                    let wh = 30.0 * s;
+                    render_card(&mut pm, pad_x, y, iw, wh, 10.0 * s, DANGER_ROW_BG, DANGER_OUTLINE);
+                    let x_sz = 22.0 * s;
+                    let x_btn_x = pad_x + iw - 6.0 * s - x_sz;
+                    let x_btn_y = y + (wh - x_sz) * 0.5;
+                    let of_w = 82.0 * s;
+                    let of_h = 22.0 * s;
+                    let of_x = x_btn_x - 4.0 * s - of_w;
+                    let of_y = y + (wh - of_h) * 0.5;
+                    let max_ww = (of_x - (pad_x + 12.0 * s) - 8.0 * s).max(120.0 * s);
+                    let short_w = fit_path_ellipsis(&ctx.fonts, &mut ctx.glyph_cache, 1, FS_CAPTION * s, &warn, max_ww);
+                    draw_text(&mut pm, &ctx.fonts, &mut ctx.glyph_cache, 1, FS_CAPTION * s, pad_x + 12.0 * s, y + 19.0 * s, &short_w, DANGER_TEXT, 0.0, None);
+                    let (h_of, _p_of) = get_hit_anim(ctx, HitId::OpenConfigFolder);
+                    if h_of > 0.02 {
+                        fill_rrect(&mut pm, of_x, of_y, of_w, of_h, 6.0 * s, (255, 123, 123, (30.0 * h_of) as u8));
+                    }
+                    stroke_rrect(&mut pm, of_x, of_y, of_w, of_h, 6.0 * s, 1.0, (255, 123, 123, 95));
+                    draw_text_centered(&mut pm, &ctx.fonts, &mut ctx.glyph_cache, 1, FS_CAPTION * s, of_x, of_y, of_w, of_h, "Open folder", DANGER_TEXT);
+                    page_hits.push(HitRect { id: HitId::OpenConfigFolder, x: of_x, y: of_y, w: of_w, h: of_h });
+                    let (h_dw, _p_dw) = get_hit_anim(ctx, HitId::DismissConfigWarn);
+                    if h_dw > 0.02 {
+                        fill_rrect(&mut pm, x_btn_x, x_btn_y, x_sz, x_sz, 6.0 * s, (255, 123, 123, (30.0 * h_dw) as u8));
+                    }
+                    draw_text_centered(&mut pm, &ctx.fonts, &mut ctx.glyph_cache, 2, FS_BODY * s, x_btn_x, x_btn_y - 0.5 * s, x_sz, x_sz, "\u{00D7}", lerp_col(DANGER_TEXT, TEXT_PRIMARY, h_dw * 0.6));
+                    page_hits.push(HitRect { id: HitId::DismissConfigWarn, x: x_btn_x, y: x_btn_y, w: x_sz, h: x_sz });
+                    warn_banner_h = wh + 8.0 * s;
+                    y += warn_banner_h;
+                }
             }
 
             // --- Pairing code card (compact, no address lines; Copy connect info + Setup guide) ---
@@ -2380,7 +2407,13 @@ fn render_page_content(ctx: &mut UiCtx, cw: u32, ch: u32, s: f32, main_x_abs: f3
 
             // --- Activity log card (collapsed by default; fits inside 880x620 with zero outer scrollbar) ---
             let log_bar_h = 42.0 * s;
-            let extra_h = LOG_DRAWER_EXTRA_H * ctx.log_anim.pos.clamp(0.0, 1.05) * s;
+            // Shrink drawer slightly if the damaged-config banner is visible so total height stays <= main_h.
+            let max_extra = if warn_banner_h > 0.0 {
+                (ch as f32 - (y - oy) - log_bar_h - 14.0 * s).clamp(52.0 * s, LOG_DRAWER_EXTRA_H * s)
+            } else {
+                LOG_DRAWER_EXTRA_H * s
+            };
+            let extra_h = max_extra * ctx.log_anim.pos.clamp(0.0, 1.05);
             let log_card_h = log_bar_h + extra_h;
             let (h_log, p_log) = get_hit_anim(ctx, HitId::ToggleLog);
             let log_bg = lerp_col(CARD_BG, CARD_HOVER, h_log * 0.7 + p_log * 0.25);
@@ -2766,6 +2799,8 @@ fn render_page_content(ctx: &mut UiCtx, cw: u32, ch: u32, s: f32, main_x_abs: f3
             let icon_x = pad_x + (iw - icon_sz) * 0.5;
             let icon_y = y + 20.0 * s;
             ctx.about_hero_icon = Some((main_x_abs + icon_x, top_abs + icon_y, icon_sz));
+            // Whisper-thin 1px light outline around the 46px squircle icon so it seats cleanly on the card.
+            stroke_rrect(&mut pm, icon_x - 0.5, icon_y - 0.5, icon_sz + 1.0, icon_sz + 1.0, 10.5 * s, 1.0, (255, 255, 255, 28));
 
             draw_text_centered(&mut pm, &ctx.fonts, &mut ctx.glyph_cache, 0, FS_MODAL * s, pad_x, y + 74.0 * s, iw, 22.0 * s, APP_NAME, TEXT_PRIMARY);
             let v_title = format!("Version {}", VERSION);
@@ -2971,7 +3006,18 @@ fn render_dashboard(ctx: &mut UiCtx) -> Option<Pixmap> {
     fill_rect(&mut pm, 0.0, 0.0, sb_w, hf, SIDEBAR_BG);
     fill_rect(&mut pm, sb_w - 1.0, 0.0, 1.0, hf, SIDEBAR_DIVIDER);
 
-    // Top brand row — app name ("AgentToPC")
+    // Top brand row — interlocking-frames icon drawn into pixmap so it dims cleanly behind modals
+    {
+        let ix = 18.0 * s;
+        let iy = 18.0 * s;
+        let isz = 24.0 * s;
+        let k = isz / 32.0;
+        fill_rrect(&mut pm, ix, iy, isz, isz, 6.8 * k, (0, 0, 0, 255));
+        stroke_rrect(&mut pm, ix + 4.5 * k, iy + 4.5 * k, 13.5 * k, 13.5 * k, 2.5 * k, 2.4 * k, (255, 255, 255, 255));
+        stroke_rrect(&mut pm, ix + 13.5 * k, iy + 13.5 * k, 13.5 * k, 13.5 * k, 2.5 * k, 4.2 * k, (0, 0, 0, 255));
+        stroke_rrect(&mut pm, ix + 13.5 * k, iy + 13.5 * k, 13.5 * k, 13.5 * k, 2.5 * k, 2.4 * k, (255, 255, 255, 255));
+        fill_rect(&mut pm, ix + 11.2 * k, iy + 16.0 * k, 4.8 * k, 3.8 * k, (255, 255, 255, 255));
+    }
     draw_text(&mut pm, &ctx.fonts, &mut ctx.glyph_cache, 0, FS_MODAL * s, 50.0 * s, 35.0 * s, APP_NAME, TEXT_PRIMARY, 0.0, None);
 
     // Nav items: General, Permissions, About
@@ -3277,7 +3323,7 @@ fn render_dashboard(ctx: &mut UiCtx) -> Option<Pixmap> {
         fill_rect(&mut pm, 0.0, 0.0, wf, hf, (0, 0, 0, 196));
         let mw = 420.0 * s;
         let mh = 196.0 * s;
-        let mx = (wf - mw) * 0.5;
+        let mx = (sb_w + (wf - sb_w - mw) * 0.5).max(sb_w + 16.0 * s);
         let my = (hf - mh) * 0.5;
         render_card(&mut pm, mx, my, mw, mh, 14.0 * s, (18, 22, 24, 255), DANGER_OUTLINE);
         draw_text(&mut pm, &ctx.fonts, &mut ctx.glyph_cache, 2, FS_MODAL * s, mx + 24.0 * s, my + 38.0 * s, "Turn on Remote Power?", DANGER_TEXT, 0.0, None);
@@ -3300,7 +3346,7 @@ fn render_dashboard(ctx: &mut UiCtx) -> Option<Pixmap> {
         let (h_c, p_c) = get_hit_anim(ctx, HitId::PowerCancel);
         draw_button(&mut pm, &mut ctx.hits, &ctx.fonts, &mut ctx.glyph_cache, h_c, p_c, HitId::PowerCancel, mx + 24.0 * s, by, bw, bh, 10.0 * s, "Cancel", FS_BODY * s, SECONDARY, SECONDARY_HOVER, SECONDARY_PRESS, TEXT_PRIMARY, Some(SECONDARY_BORDER), true);
         let (h_on, p_on) = get_hit_anim(ctx, HitId::PowerTurnOn);
-        draw_button(&mut pm, &mut ctx.hits, &ctx.fonts, &mut ctx.glyph_cache, h_on, p_on, HitId::PowerTurnOn, mx + 24.0 * s + bw + FS_CAPTION * s, by, bw, bh, 10.0 * s, "Turn on", FS_BODY * s, DANGER_SOLID, DANGER_SOLID_HOVER, DANGER_SOLID_PRESS, TEXT_PRIMARY, Some(DANGER_SOLID), true);
+        draw_button(&mut pm, &mut ctx.hits, &ctx.fonts, &mut ctx.glyph_cache, h_on, p_on, HitId::PowerTurnOn, mx + 24.0 * s + bw + 10.0 * s, by, bw, bh, 10.0 * s, "Turn on", FS_BODY * s, DANGER_SOLID, DANGER_SOLID_HOVER, DANGER_SOLID_PRESS, TEXT_PRIMARY, Some(DANGER_SOLID), true);
     }
 
     // --- First-run / reusable "Connect an AI agent" Setup Modal ---
@@ -3309,9 +3355,9 @@ fn render_dashboard(ctx: &mut UiCtx) -> Option<Pixmap> {
         fill_rect(&mut pm, 0.0, 0.0, wf, hf, (0, 0, 0, 204));
         ctx.hits.push(HitRect { id: HitId::SetupModalClose, x: 0.0, y: 0.0, w: wf, h: hf });
 
-        let mw = (wf - 84.0 * s).min(524.0 * s).max(360.0 * s);
+        let mw = (wf - sb_w - 40.0 * s).min(524.0 * s).max(360.0 * s);
         let mh = (hf - 84.0 * s).min(388.0 * s).max(300.0 * s);
-        let mx = (wf - mw) * 0.5;
+        let mx = (sb_w + (wf - sb_w - mw) * 0.5).max(sb_w + 16.0 * s);
         let my = (hf - mh) * 0.5;
         render_card(&mut pm, mx, my, mw, mh, 14.0 * s, (16, 20, 22, 255), CARD_BORDER);
         ctx.hits.push(HitRect { id: HitId::SetupModalBody, x: mx, y: my, w: mw, h: mh });
@@ -3408,7 +3454,12 @@ fn render_dashboard(ctx: &mut UiCtx) -> Option<Pixmap> {
         let gb_x = mx + mw - pad - gb_w;
         let gb_y = ftr_y + (ftr_h - gb_h) * 0.5;
         let (h_gb, p_gb) = get_hit_anim(ctx, HitId::SetupModalClose);
-        draw_button(&mut pm, &mut ctx.hits, &ctx.fonts, &mut ctx.glyph_cache, h_gb, p_gb, HitId::SetupModalClose, gb_x, gb_y, gb_w, gb_h, 10.0 * s, "Got it", FS_BODY * s, MINT, MINT_HOVER, MINT_PRESS, MINT_INK, None, true);
+        // Single focal point per state: while disconnected Step 3 Connect is the lone solid-mint CTA.
+        if setup_running {
+            draw_button(&mut pm, &mut ctx.hits, &ctx.fonts, &mut ctx.glyph_cache, h_gb, p_gb, HitId::SetupModalClose, gb_x, gb_y, gb_w, gb_h, 10.0 * s, "Done", FS_BODY * s, MINT, MINT_HOVER, MINT_PRESS, MINT_INK, None, true);
+        } else {
+            draw_button(&mut pm, &mut ctx.hits, &ctx.fonts, &mut ctx.glyph_cache, h_gb, p_gb, HitId::SetupModalClose, gb_x, gb_y, gb_w, gb_h, 10.0 * s, "Got it", FS_BODY * s, SECONDARY, SECONDARY_HOVER, SECONDARY_PRESS, TEXT_PRIMARY, Some(SECONDARY_BORDER), true);
+        }
     }
 
     // --- In-app What's New Modal (fits cleanly inside 760x534, scrollable) ---
@@ -3418,9 +3469,9 @@ fn render_dashboard(ctx: &mut UiCtx) -> Option<Pixmap> {
         // Clicking dimmed backdrop closes modal
         ctx.hits.push(HitRect { id: HitId::WhatsNewBackdrop, x: 0.0, y: 0.0, w: wf, h: hf });
 
-        let mw = (wf - 76.0 * s).min(560.0 * s).max(360.0 * s);
+        let mw = (wf - sb_w - 40.0 * s).min(524.0 * s).max(360.0 * s);
         let mh = (hf - 68.0 * s).min(436.0 * s).max(260.0 * s);
-        let mx = (wf - mw) * 0.5;
+        let mx = (sb_w + (wf - sb_w - mw) * 0.5).max(sb_w + 16.0 * s);
         let my = (hf - mh) * 0.5;
         render_card(&mut pm, mx, my, mw, mh, 14.0 * s, (16, 20, 22, 255), CARD_BORDER);
         // Swallow clicks inside the modal body so they don't hit the backdrop
@@ -3621,22 +3672,8 @@ fn blit_pixmap(hwnd: HWND, ctx: &mut UiCtx, pm: &Pixmap) {
     }
     let mut ps: PAINTSTRUCT = unsafe { std::mem::zeroed() };
     unsafe {
-        if !ctx.power_modal_open && !ctx.setup_modal_open && !ctx.whats_new_modal_open && !ctx.icon_sidebar.is_null() {
+        if !ctx.power_modal_open && !ctx.setup_modal_open && !ctx.whats_new_modal_open {
             let s = ctx.scale;
-            let sz = (24.0 * s).round() as i32;
-            let ix = (18.0 * s).round() as i32;
-            let iy = (18.0 * s).round() as i32;
-            DrawIconEx(
-                ctx.hdc_mem as _,
-                ix,
-                iy,
-                ctx.icon_sidebar,
-                sz,
-                sz,
-                0,
-                std::ptr::null_mut(),
-                DI_NORMAL,
-            );
             if let Some((hx, hy, hsz)) = ctx.about_hero_icon {
                 if !ctx.icon_big.is_null() && hy >= CAPTION_H * s - 4.0 && hy + hsz <= h as f32 {
                     DrawIconEx(
@@ -3702,6 +3739,7 @@ fn handle_click(hwnd: HWND, ctx: &mut UiCtx, id: HitId) {
             ctx.focus_id = None;
         }
         HitId::StartStopBridge => {
+            ctx.toast = None;
             if ctx.state.server_running.load(Ordering::SeqCst) {
                 stop_server(&ctx.state);
             } else if let Err(e) = start_server(ctx.state.clone()) {
@@ -3715,6 +3753,7 @@ fn handle_click(hwnd: HWND, ctx: &mut UiCtx, id: HitId) {
             ctx.state.notify_pill();
         }
         HitId::SetupConnect => {
+            ctx.toast = None;
             if !ctx.state.server_running.load(Ordering::SeqCst) {
                 if let Err(e) = start_server(ctx.state.clone()) {
                     ctx.state.log(format!("Server start failed: {}", e));
@@ -3725,6 +3764,14 @@ fn handle_click(hwnd: HWND, ctx: &mut UiCtx, id: HitId) {
                 update_tray_tooltip(hwnd, ctx);
                 ctx.state.notify_pill();
             }
+        }
+        HitId::OpenConfigFolder => {
+            if let Some(dir) = crate::config::config_path().parent() {
+                let _ = shell_open(&dir.to_string_lossy());
+            }
+        }
+        HitId::DismissConfigWarn => {
+            ctx.config_warn_dismissed = true;
         }
         HitId::CopyCodeIcon => {
             let code = ctx.state.pairing_code();
@@ -3796,6 +3843,7 @@ fn handle_click(hwnd: HWND, ctx: &mut UiCtx, id: HitId) {
                     .or_insert_with(|| SpringVal::new(if cur { 1.0 } else { 0.0 }, TOGGLE_OMEGA, TOGGLE_ZETA));
                 sp.set_target(if next { 1.0 } else { 0.0 }, TOGGLE_OMEGA, TOGGLE_ZETA);
                 ensure_anim_timer(hwnd, ctx);
+                ctx.toast = None;
                 ctx.state.set_perm(key, next);
                 update_tray_tooltip(hwnd, ctx);
             }
@@ -3805,6 +3853,7 @@ fn handle_click(hwnd: HWND, ctx: &mut UiCtx, id: HitId) {
         }
         HitId::PowerTurnOn => {
             ctx.power_modal_open = false;
+            ctx.toast = None;
             ctx.toggle_anims
                 .entry(HitId::Perm("power"))
                 .or_insert_with(|| SpringVal::new(0.0, TOGGLE_OMEGA, TOGGLE_ZETA))
@@ -3828,7 +3877,9 @@ fn handle_click(hwnd: HWND, ctx: &mut UiCtx, id: HitId) {
         }
         HitId::PauseResume => {
             let paused = ctx.state.sharing_paused.load(Ordering::SeqCst);
-            ctx.state.set_sharing_paused(!paused, "dashboard button");
+            let next_paused = !paused;
+            ctx.state.set_sharing_paused(next_paused, "dashboard");
+            show_toast(hwnd, ctx, if next_paused { "Agent paused" } else { "Agent resumed" });
             update_tray_tooltip(hwnd, ctx);
         }
         HitId::SavePreset => {
@@ -4744,6 +4795,7 @@ unsafe extern "system" fn wndproc(
                                 if drag_went || now_hit == Some(HitId::StartStopBridge) {
                                     let cur = ctx.state.server_running.load(Ordering::SeqCst);
                                     if target_on != cur {
+                                        ctx.toast = None;
                                         if target_on {
                                             if let Err(e) = start_server(ctx.state.clone()) {
                                                 ctx.state.log(format!("Server start failed: {}", e));
@@ -4914,7 +4966,7 @@ unsafe extern "system" fn wndproc(
                             DeleteDC(ctx.hdc_mem as _);
                             ctx.hdc_mem = std::ptr::null_mut();
                         }
-                        for ic in [ctx.icon_big, ctx.icon_small, ctx.icon_sidebar] {
+                        for ic in [ctx.icon_big, ctx.icon_small] {
                             if !ic.is_null() {
                                 DestroyIcon(ic);
                             }
@@ -4954,7 +5006,6 @@ pub fn create_dashboard_window(state: Arc<AppState>) -> HWND {
     };
     let icon_big = load_icon_from_ico_bytes(ICON_ICO_BYTES, 48);
     let icon_small = load_icon_from_ico_bytes(ICON_ICO_BYTES, 16);
-    let icon_sidebar = load_icon_from_ico_bytes(ICON_ICO_BYTES, 32);
     let icon_tray_on = create_tray_state_icon(true);
     let icon_tray_off = create_tray_state_icon(false);
 
@@ -5038,6 +5089,7 @@ pub fn create_dashboard_window(state: Arc<AppState>) -> HWND {
         power_modal_open: false,
         setup_modal_open: !state.cfg.lock().unwrap().setup_seen,
         whats_new_modal_open: false,
+        config_warn_dismissed: false,
         whats_new_scroll: 0.0,
         whats_new_max_scroll: 0.0,
         whats_new_rect: (0.0, 0.0, 0.0, 0.0),
@@ -5050,7 +5102,6 @@ pub fn create_dashboard_window(state: Arc<AppState>) -> HWND {
         last_anim_tick: Instant::now(),
         icon_big,
         icon_small,
-        icon_sidebar,
         icon_tray_on,
         icon_tray_off,
         tray_added: false,
