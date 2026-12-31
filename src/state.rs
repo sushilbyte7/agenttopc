@@ -370,6 +370,50 @@ impl AppState {
         Some(count)
     }
 
+    /// Returns true if the 6 non-power permissions currently match the saved preset.
+    pub fn preset_matches_current(&self) -> bool {
+        let cfg = self.cfg.lock().unwrap();
+        let Some(ref preset) = cfg.saved_preset else {
+            return false;
+        };
+        [
+            "screen_sharing",
+            "screen_control",
+            "files",
+            "apps",
+            "device",
+            "shell",
+        ]
+        .iter()
+        .all(|k| cfg.permissions.get(k) == preset.get(k))
+    }
+
+    /// Turns all 7 permissions OFF without disconnecting, rotating the pairing code,
+    /// or erasing the saved preset.
+    pub fn turn_all_perms_off(&self) {
+        {
+            let mut cfg = self.cfg.lock().unwrap();
+            for key in [
+                "screen_sharing",
+                "screen_control",
+                "files",
+                "apps",
+                "device",
+                "shell",
+                "power",
+            ] {
+                cfg.permissions.set(key, false);
+            }
+            save_config(&cfg);
+        }
+        self.sharing_paused.store(false, Ordering::SeqCst);
+        self.clear_frame();
+        self.log("All permissions turned off (connection and pairing code kept).");
+        self.notify_border();
+        self.notify_pill();
+        self.notify_ui(WM_APP_REFRESH);
+    }
+
     /// Turn EVERY permission OFF, clear paused, stop server, clear frames, and rotate pairing code.
     pub fn emergency_disconnect(&self, source: &str) {
         self.sharing_paused.store(false, Ordering::SeqCst);
