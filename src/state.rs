@@ -5,7 +5,7 @@ use crate::config::{
 use std::collections::{HashMap, VecDeque};
 use std::fs::{create_dir_all, remove_file};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
@@ -141,6 +141,11 @@ pub struct AppState {
     pub ui_hwnd: Mutex<isize>,
     pub border_hwnd: Mutex<isize>,
     pub pill_hwnd: Mutex<isize>,
+    /// Live top-edge cutout span (physical screen X) owned by the pill window so
+    /// border.rs never draws bezel or glow behind/under the pill.
+    pub pill_cutout_active: AtomicBool,
+    pub pill_cutout_left: AtomicI32,
+    pub pill_cutout_right: AtomicI32,
     pub server_handle: Mutex<Option<Arc<tiny_http::Server>>>,
     pub cached_ips: Mutex<Vec<String>>,
     pub update_status: Mutex<UpdateStatus>,
@@ -190,6 +195,9 @@ impl AppState {
             ui_hwnd: Mutex::new(0),
             border_hwnd: Mutex::new(0),
             pill_hwnd: Mutex::new(0),
+            pill_cutout_active: AtomicBool::new(false),
+            pill_cutout_left: AtomicI32::new(0),
+            pill_cutout_right: AtomicI32::new(0),
             server_handle: Mutex::new(None),
             cached_ips: Mutex::new(Vec::new()),
             update_status: Mutex::new(UpdateStatus::Idle),

@@ -30,31 +30,38 @@ const ANIM_TIMER_ID: usize = 11;
 const ANIM_TICK_MS: u32 = 16; // smooth 60fps for springs / morph / fade
 const BREATH_TICK_MS: u32 = 33; // ~30fps for subtle Active breathing
 
-// Exact reference notch dimensions (logical CSS px, scaled by monitor DPI)
-const BEZEL_W: f32 = 6.0;
+// Exact reference notch dimensions extracted from live Muse overlay (logical CSS px, scaled by DPI)
+// Keeps our requested 308x40 notch body while matching the live shoulder/corner/glow geometry.
+const BEZEL_W: f32 = crate::border::BEZEL_W;
+const BORDER_FILLET_R: f32 = crate::border::FILLET_R;
 const NOTCH_W: f32 = 308.0;
 const NOTCH_H: f32 = 40.0;
-const SHOULDER_R: f32 = 17.0; // measured ~17.4px CSS concave shoulder radius
-const BOT_R: f32 = 18.0; // measured ~18.3px CSS bottom convex corner radius
+const SHOULDER_R: f32 = 15.0; // measured 14.80 CSS px concave shoulder radius (rms 0.21px)
+const BOT_R: f32 = 17.5; // measured 17.44 CSS px bottom convex corner radius (rms 0.20px)
 const GLOW_FALLOFF_PX: f32 = 26.0; // ~26px CSS continuous glow spread
-const GLOW_PAD: f32 = 28.0; // transparent margin around silhouette for full glow
-const WIN_BASE_W: f32 = NOTCH_W + (SHOULDER_R + GLOW_PAD) * 2.0; // 398px logical
+const GLOW_PAD: f32 = 28.0; // transparent margin around silhouette for full glow & border handoff
+const WIN_BASE_W: f32 = NOTCH_W + (SHOULDER_R + GLOW_PAD) * 2.0; // 394px logical
 const PANEL_EXTRA_H: f32 = 74.0;
 
 // Exact reference notch glow profile (stronger than border: peak ~#928a8c vs border ~#7c7677)
-// Matches CSS drop-shadow(0 0 2px 90%) + drop-shadow(0 0 12px 70%) on #E4DBD2 over dark bg.
+// Tight two-stage profile matching live Muse overlay (c1=0.322 s1=1.7 + c2=0.271 s2=9.5, rms 0.0073)
 const ACTIVE_GLOW_RGB: (f32, f32, f32) = (228.0 / 255.0, 219.0 / 255.0, 210.0 / 255.0); // #E4DBD2
 const PAUSED_GLOW_RGB: (f32, f32, f32) = (138.0 / 255.0, 141.0 / 255.0, 145.0 / 255.0); // #8a8d91
 const PAUSED_INTENSITY_SCALE: f32 = 0.35; // 35% of Active intensity
 const PAUSED_SPREAD_RATIO: f32 = 0.5; // half spread (13px CSS)
-const NOTCH_GLOW_STOPS: [(f32, f32); 8] = [
+const NOTCH_GLOW_STOPS: [(f32, f32); 13] = [
     (0.0, 0.62),
-    (1.0, 0.58),
-    (2.0, 0.50),
-    (4.0, 0.36),
-    (6.0, 0.27),
-    (10.0, 0.18),
-    (16.0, 0.10),
+    (1.0, 0.53),
+    (2.0, 0.42),
+    (3.0, 0.33),
+    (4.0, 0.28),
+    (6.0, 0.23),
+    (8.0, 0.18),
+    (10.0, 0.15),
+    (12.0, 0.12),
+    (16.0, 0.07),
+    (20.0, 0.035),
+    (24.0, 0.018),
     (26.0, 0.00),
 ];
 
@@ -240,7 +247,7 @@ struct PillCtx {
     chev_click_suppressed: bool,
     /// Cached signed distance map for the layered surface to avoid sqrt() per breathing frame.
     sd_cache: Vec<f32>,
-    sd_cache_key: (i32, i32, i32),
+    sd_cache_key: (i32, i32, i32, i32),
     timer_ms: u32,
     last_tick: Instant,
     hdc_mem: *mut core::ffi::c_void,
@@ -470,8 +477,9 @@ fn notch_ratio_from_x(screen_w: i32, win_w: i32, scale: f32, pos_x: i32) -> f32 
     }
 }
 
-/// Signed distance to the fused notch + concave shoulders silhouette (in physical px).
+/// Signed distance to the fused notch + concave shoulders + top bezel silhouette (in physical px).
 /// Returns `< 0` inside opaque `#0b0b0c` notch/shoulder/bezel, `> 0` outside in glow/screen.
+/// Exact Euclidean distance to the union keeps the junction and bottom-corner glow C0-continuous.
 fn notch_silhouette_sd(
     px: f32,
     py: f32,
@@ -490,12 +498,10 @@ fn notch_silhouette_sd(
     let x = if px > w * 0.5 { w - px } else { px };
     let r_bot = bot_r.min((right - left) * 0.5).min((body_h - bezel_h).max(0.0)).max(0.0);
 
-    // Inside top bezel strip: opaque only across [sh_l, sh_r]; fully transparent in outer glow_pad
+    // Inside top bezel strip: continuous across the entire pill window so border.rs can
+    // mask out [pill_cutout_left, pill_cutout_right] with zero seam or double-blending.
     if py < bezel_h {
-        if x >= sh_l {
-            return -(bezel_h - py).max(0.001);
-        }
-        return GLOW_FALLOFF_PX + 1.0;
+        return -(bezel_h - py).max(0.001);
     }
 
     let scx = sh_l;
@@ -536,21 +542,93 @@ fn notch_silhouette_sd(
         return shoulder_r - dist;
     }
 
-    // Below shoulder cutout: distance to vertical left wall or bottom-left convex corner
-    if x >= sh_l && py > scy {
-        let cy = body_h - r_bot;
-        if py <= cy {
-            return left - x;
-        }
+    // Distance to vertical left wall or bottom-left convex corner
+    let cy = body_h - r_bot;
+    let d_body = if py <= scy {
+        let dx = sh_l - x;
+        let dy = py - bezel_h;
+        (dx * dx + dy * dy).sqrt()
+    } else if py <= cy {
+        left - x
+    } else {
         let cx = left + r_bot;
-        return ((x - cx) * (x - cx) + (py - cy) * (py - cy)).sqrt() - r_bot;
-    }
+        ((x - cx) * (x - cx) + (py - cy) * (py - cy)).sqrt() - r_bot
+    };
 
-    // Far left of shoulder (x < sh_l, py >= bezel_h): radial distance from shoulder tip (sh_l, bezel_h)
-    // so notch's stronger glow tapers smoothly into the top border glow with zero hard seam.
-    let dx = sh_l - x;
-    let dy = py - bezel_h;
-    (dx * dx + dy * dy).sqrt()
+    if x >= sh_l {
+        return d_body;
+    }
+    // Left/right of shoulder tip: true Euclidean distance to union(top bezel, notch body/corner)
+    // so there is zero vertical step at x = sh_l and zero boxy slab beside bottom corners.
+    (py - bezel_h).min(d_body)
+}
+
+/// Computes the unified glow alpha at `(px, py)` for distance `sd` (physical px),
+/// smoothly blending from border glow (0.49 peak) at the outer window edges to
+/// stronger notch glow (0.62 peak) around the shoulders, walls, and bottom edge.
+#[allow(clippy::too_many_arguments)]
+fn unified_glow_alpha(
+    px: f32,
+    py: f32,
+    wf: f32,
+    sd: f32,
+    body_h: f32,
+    bezel_h: f32,
+    shoulder_r: f32,
+    bot_r: f32,
+    glow_pad: f32,
+    scale: f32,
+    pause_eased: f32,
+) -> f32 {
+    if sd <= -0.5 {
+        return 0.0;
+    }
+    let d_logical = sd.max(0.0) / scale;
+    let na = active_glow_alpha(d_logical) * (1.0 - pause_eased)
+        + paused_glow_alpha(d_logical) * pause_eased;
+    let x = if px > wf * 0.5 { wf - px } else { px };
+    if x >= glow_pad {
+        return na;
+    }
+    let d_bezel = (py - bezel_h).max(0.0);
+    let left = glow_pad + shoulder_r;
+    let right = wf - left;
+    let r_bot = bot_r.min((right - left) * 0.5).min((body_h - bezel_h).max(0.0)).max(0.0);
+    let cy = body_h - r_bot;
+    let d_body = if py <= bezel_h + shoulder_r {
+        let dx = glow_pad - x;
+        let dy = d_bezel;
+        (dx * dx + dy * dy).sqrt()
+    } else if py <= cy {
+        left - x
+    } else {
+        let cx = left + r_bot;
+        ((x - cx) * (x - cx) + (py - cy) * (py - cy)).sqrt() - r_bot
+    };
+    let h_blend = smoothstep(x / glow_pad.max(1.0));
+    let proximity = smoothstep((d_bezel - d_body + 6.0 * scale) / (12.0 * scale).max(1.0));
+    let n_blend = h_blend.max(proximity);
+    if n_blend >= 0.999 {
+        return na;
+    }
+    let ba = crate::border::active_glow_alpha(d_logical) * (1.0 - pause_eased)
+        + crate::border::paused_glow_alpha(d_logical) * pause_eased;
+    ba * (1.0 - n_blend) + na * n_blend
+}
+
+/// Updates the shared top-edge cutout span in AppState so border.rs routes around the pill.
+fn publish_cutout(ctx: &PillCtx, active: bool) {
+    let prev_act = ctx.state.pill_cutout_active.load(Ordering::Acquire);
+    let prev_l = ctx.state.pill_cutout_left.load(Ordering::Acquire);
+    let prev_r = ctx.state.pill_cutout_right.load(Ordering::Acquire);
+    let new_l = ctx.pos_x;
+    let new_r = ctx.pos_x + ctx.win_w;
+    if prev_act != active || (active && (prev_l != new_l || prev_r != new_r)) {
+        ctx.state.pill_cutout_left.store(new_l, Ordering::Release);
+        ctx.state.pill_cutout_right.store(new_r, Ordering::Release);
+        ctx.state.pill_cutout_active.store(active, Ordering::Release);
+        ctx.state.notify_border();
+    }
 }
 
 fn hit_inside_notch_body(cx: f32, cy: f32, w: f32, body_h: f32, scale: f32) -> bool {
@@ -1246,15 +1324,25 @@ fn push_layered(hwnd: HWND, ctx: &mut PillCtx, pm: &Pixmap) {
     let gg = ACTIVE_GLOW_RGB.1 * (1.0 - pause_eased) + PAUSED_GLOW_RGB.1 * pause_eased;
     let gb = ACTIVE_GLOW_RGB.2 * (1.0 - pause_eased) + PAUSED_GLOW_RGB.2 * pause_eased;
 
-    let bezel_h = BEZEL_W * ctx.scale;
-    let shoulder_r = SHOULDER_R * ctx.scale;
+    let bezel_h = BEZEL_W * ctx.scale * show_eased;
+    let shoulder_r = (SHOULDER_R * ctx.scale).min((ctx.body_h - BEZEL_W * ctx.scale).max(0.0) * show_eased);
     let bot_r = BOT_R * ctx.scale;
     let glow_pad = GLOW_PAD * ctx.scale;
     let wf = w as f32;
     let body_h = ctx.body_h;
+    let full_bezel_h = BEZEL_W * ctx.scale;
+    let eff_body_h = bezel_h + (body_h - full_bezel_h).max(0.0) * show_eased;
+    let pm_shift_y = (body_h - eff_body_h).round() as i32;
+    let (sw, _sh) = screen_size();
+    let corner_safe = ((BEZEL_W + BORDER_FILLET_R) * ctx.scale).ceil() as i32;
 
-    // Cache signed-distance grid when body_h is unchanged (breathing scales alpha with zero sqrt() cost).
-    let cache_key = (w, h, (body_h * 4.0).round() as i32);
+    // Cache signed-distance grid when geometry is unchanged (breathing scales alpha with zero sqrt() cost).
+    let cache_key = (
+        w,
+        h,
+        (eff_body_h * 4.0).round() as i32,
+        (bezel_h * 4.0).round() as i32,
+    );
     if ctx.sd_cache_key != cache_key || ctx.sd_cache.len() != (w * h) as usize {
         ctx.sd_cache.resize((w * h) as usize, 0.0);
         for y in 0..h {
@@ -1263,13 +1351,14 @@ fn push_layered(hwnd: HWND, ctx: &mut PillCtx, pm: &Pixmap) {
             for x in 0..w {
                 let px = x as f32 + 0.5;
                 ctx.sd_cache[row + x as usize] =
-                    notch_silhouette_sd(px, py, wf, body_h, bezel_h, shoulder_r, bot_r, glow_pad);
+                    notch_silhouette_sd(px, py, wf, eff_body_h, bezel_h, shoulder_r, bot_r, glow_pad);
             }
         }
         ctx.sd_cache_key = cache_key;
     }
 
-    let active_rows = pm_h.min(h);
+    let active_rows = (eff_body_h + glow_pad).ceil() as i32;
+    let active_rows = active_rows.min(h);
     let src = pm.data();
     let dst = unsafe { std::slice::from_raw_parts_mut(ctx.bits, (w * h) as usize) };
     for y in 0..h {
@@ -1281,8 +1370,16 @@ fn push_layered(hwnd: HWND, ctx: &mut PillCtx, pm: &Pixmap) {
             }
             continue;
         }
+        let sy = (y + pm_shift_y).clamp(0, (pm_h - 1).max(0));
+        let py = y as f32 + 0.5;
         for x in 0..w {
             if x >= pm_w {
+                dst[row + x as usize] = 0;
+                continue;
+            }
+            // Leave outer screen corner fillets owned strictly by border.rs at extreme drag positions.
+            let screen_x = ctx.pos_x + x;
+            if screen_x < corner_safe || screen_x >= sw - corner_safe {
                 dst[row + x as usize] = 0;
                 continue;
             }
@@ -1291,27 +1388,40 @@ fn push_layered(hwnd: HWND, ctx: &mut PillCtx, pm: &Pixmap) {
             // Opaque notch/shoulder/bezel coverage
             let notch_cov = (0.5 - sd).clamp(0.0, 1.0) * show_eased;
 
-            // Continuous glow wrapping shoulders, sides, bottom corners, bottom edge
-            let glow_a = if sd > -0.5 {
-                let d_logical = sd.max(0.0) / ctx.scale;
-                let ga = active_glow_alpha(d_logical) * (1.0 - pause_eased)
-                    + paused_glow_alpha(d_logical) * pause_eased;
-                ga * breath_mul * show_eased
-            } else {
-                0.0
-            };
+            // Continuous glow routing around shoulders, sides, bottom corners, and bottom edge.
+            let glow_a = unified_glow_alpha(
+                x as f32 + 0.5,
+                py,
+                wf,
+                sd,
+                eff_body_h,
+                bezel_h,
+                shoulder_r,
+                bot_r,
+                glow_pad,
+                ctx.scale,
+                pause_eased,
+            ) * breath_mul
+                * show_eased;
 
             if notch_cov <= 0.001 && glow_a <= 0.001 {
                 dst[row + x as usize] = 0;
                 continue;
             }
 
-            // Porter-Duff source-over: opaque notch (#0b0b0c + controls) over soft glow
-            let i = ((y * pm_w + x) * 4) as usize;
-            let nr = src[i] as f32 / 255.0;
-            let ng = src[i + 1] as f32 / 255.0;
-            let nb = src[i + 2] as f32 / 255.0;
-            let na = src[i + 3] as f32 / 255.0;
+            // Porter-Duff source-over: opaque notch (#0b0b0c + controls) over soft glow.
+            // Keep the top bezel strip pure #0b0b0c while sliding text/controls out during morph.
+            let (nr, ng, nb, na) = if y < bezel_h.ceil() as i32 {
+                (11.0 / 255.0, 11.0 / 255.0, 12.0 / 255.0, 1.0)
+            } else {
+                let i = ((sy * pm_w + x) * 4) as usize;
+                (
+                    src[i] as f32 / 255.0,
+                    src[i + 1] as f32 / 255.0,
+                    src[i + 2] as f32 / 255.0,
+                    src[i + 3] as f32 / 255.0,
+                )
+            };
 
             let a_n = na * notch_cov;
             let inv_n = 1.0 - a_n;
@@ -1328,7 +1438,9 @@ fn push_layered(hwnd: HWND, ctx: &mut PillCtx, pm: &Pixmap) {
         }
     }
 
-    let slide_y = -((1.0 - show_eased) * body_h).round() as i32;
+    // Keep the window anchored at y=0 so the top bezel strip stays glued seamlessly to border.rs
+    // while the notch body morphs out/in behind it.
+    let slide_y = 0;
     ctx.pos_y = slide_y;
 
     // Composite hover tooltip pill on top of glow/surface without altering notch silhouette SDF.
@@ -1452,14 +1564,16 @@ fn sync_pill(hwnd: HWND) {
                 if active {
                     ctx.show_target = 1.0;
                     ctx.last_tick = Instant::now();
+                    ctx.breath_t = ctx.state.start_instant.elapsed().as_secs_f32() % BREATH_PERIOD_SECS;
                     if !ctx.visible {
                         ctx.visible = true;
                         ctx.show_t = 0.0;
                         ctx.pause_mix = target_mix;
-                        ctx.breath_t = 0.0;
+                        publish_cutout(ctx, true);
                         repaint_now(hwnd, ctx);
                         show_now = true;
                     } else {
+                        publish_cutout(ctx, true);
                         repaint_now(hwnd, ctx);
                     }
                     let want = desired_timer_ms(ctx);
@@ -1474,6 +1588,7 @@ fn sync_pill(hwnd: HWND) {
                 } else {
                     ctx.show_t = 0.0;
                     ctx.show_target = 0.0;
+                    publish_cutout(ctx, false);
                     stop_timer(hwnd, ctx);
                 }
             }
@@ -1653,9 +1768,9 @@ unsafe extern "system" fn pill_wndproc(
                                 ctx.pause_mix = target_mix;
                             }
 
-                            // Active breathing (same period/depth as border.rs)
+                            // Active breathing (phase-locked with border.rs)
                             if ctx.show_target > 0.5 && ctx.pause_mix < 0.999 {
-                                ctx.breath_t = (ctx.breath_t + dt) % BREATH_PERIOD_SECS;
+                                ctx.breath_t = ctx.state.start_instant.elapsed().as_secs_f32() % BREATH_PERIOD_SECS;
                                 dirty = true;
                             }
 
@@ -1727,11 +1842,13 @@ unsafe extern "system" fn pill_wndproc(
                                 ctx.notch_x_ratio = next_ratio;
                                 let (sw, _sh) = screen_size();
                                 ctx.pos_x = notch_pos_x(sw, ctx.win_w, ctx.scale, next_ratio);
+                                publish_cutout(ctx, true);
                                 dirty = true;
                                 if t >= 1.0 {
                                     ctx.notch_x_ratio = 0.5;
                                     ctx.pos_x = notch_pos_x(sw, ctx.win_w, ctx.scale, 0.5);
                                     ctx.return_anim = None;
+                                    publish_cutout(ctx, true);
                                 }
                             }
 
@@ -1755,6 +1872,7 @@ unsafe extern "system" fn pill_wndproc(
                             if ctx.show_target <= 0.0 && ctx.show_t <= 0.001 {
                                 ctx.visible = false;
                                 ctx.show_t = 0.0;
+                                publish_cutout(ctx, false);
                                 stop_timer(hwnd, ctx);
                                 hide_now = true;
                             } else {
@@ -1824,6 +1942,8 @@ unsafe extern "system" fn pill_wndproc(
                                 let nx = (ctx.drag_start_win_x + dx).clamp(min_x, max_x);
                                 ctx.pos_x = nx;
                                 ctx.notch_x_ratio = notch_ratio_from_x(sw, ctx.win_w, ctx.scale, nx);
+                                publish_cutout(ctx, true);
+                                repaint_now(hwnd, ctx);
                                 SetWindowPos(
                                     hwnd,
                                     HWND_TOPMOST,
@@ -1994,7 +2114,7 @@ pub fn create_pill_window(state: Arc<AppState>) -> HWND {
         hover_close_at: None,
         chev_click_suppressed: false,
         sd_cache: Vec::new(),
-        sd_cache_key: (0, 0, 0),
+        sd_cache_key: (0, 0, 0, 0),
         timer_ms: 0,
         last_tick: Instant::now(),
         hdc_mem: std::ptr::null_mut(),
@@ -2070,32 +2190,41 @@ mod tests {
 
     #[test]
     fn notch_silhouette_shoulders_and_bottom_corners() {
-        // scale 1.0: glow_pad=28, shoulder_r=17, bot_r=18, w=390, body_h=42, bezel_h=6
-        let w = 390.0;
-        let body_h = 42.0;
+        // scale 1.0: glow_pad=28, shoulder_r=15, bot_r=17.5, w=394, body_h=40, bezel_h=6
+        let w = 394.0;
+        let body_h = 40.0;
         // Inside opaque notch body
-        assert!(notch_silhouette_sd(195.0, 24.0, w, body_h, 6.0, 17.0, 18.0, 28.0) < 0.0);
+        assert!(notch_silhouette_sd(197.0, 24.0, w, body_h, 6.0, 15.0, 17.5, 28.0) < 0.0);
+        // Inside top bezel strip left of shoulder is opaque (-3px) matching border.rs
+        assert!((notch_silhouette_sd(10.0, 3.0, w, body_h, 6.0, 15.0, 17.5, 28.0) + 3.0).abs() < 1e-3);
+        // Below top bezel left of shoulder matches straight top border distance (py - bezel_h = 4px)
+        assert!((notch_silhouette_sd(10.0, 10.0, w, body_h, 6.0, 15.0, 17.5, 28.0) - 4.0).abs() < 1e-3);
         // Directly below bottom edge is positive (glow zone)
-        let d_bot = notch_silhouette_sd(195.0, 44.0, w, body_h, 6.0, 17.0, 18.0, 28.0);
+        let d_bot = notch_silhouette_sd(197.0, 42.0, w, body_h, 6.0, 15.0, 17.5, 28.0);
         assert!((d_bot - 2.0).abs() < 1e-3, "got {d_bot}");
-        // Left of straight notch wall (x=42, y=23.5; wall at 45, scy=23, corner cy=24) -> d=3px
-        let d_left = notch_silhouette_sd(42.0, 23.5, w, body_h, 6.0, 17.0, 18.0, 28.0);
+        // Left of straight notch wall (x=40, y=22.0; wall at 43, scy=21, corner cy=22.5) -> d=3px
+        let d_left = notch_silhouette_sd(40.0, 22.0, w, body_h, 6.0, 15.0, 17.5, 28.0);
         assert!((d_left - 3.0).abs() < 1e-3, "got {d_left}");
-        // Right of straight notch wall mirrored (x=348, y=23.5; wall at 345) -> d=3px
-        let d_right = notch_silhouette_sd(348.0, 23.5, w, body_h, 6.0, 17.0, 18.0, 28.0);
+        // Right of straight notch wall mirrored (x=354, y=22.0; wall at 351) -> d=3px
+        let d_right = notch_silhouette_sd(354.0, 22.0, w, body_h, 6.0, 15.0, 17.5, 28.0);
         assert!((d_right - 3.0).abs() < 1e-3, "got {d_right}");
-        // Outside bottom-left rounded corner (x=42, y=30; cy=24) -> diagonal distance > 3px
-        assert!(notch_silhouette_sd(42.0, 30.0, w, body_h, 6.0, 17.0, 18.0, 28.0) > 3.0);
-        // Inside concave shoulder fillet material near (44, 7) is negative (opaque)
-        assert!(notch_silhouette_sd(44.0, 7.0, w, body_h, 6.0, 17.0, 18.0, 28.0) < 0.0);
-        // Outside rounded bottom-left corner (45, 42) is positive (glow zone)
-        assert!(notch_silhouette_sd(46.0, 41.0, w, body_h, 6.0, 17.0, 18.0, 28.0) > 0.0);
+        // Outside bottom-left rounded corner (x=40, y=30; cy=22.5) -> diagonal distance > 3px
+        assert!(notch_silhouette_sd(40.0, 30.0, w, body_h, 6.0, 15.0, 17.5, 28.0) > 3.0);
+        // Inside concave shoulder fillet material near (42, 7) is negative (opaque)
+        assert!(notch_silhouette_sd(42.0, 7.0, w, body_h, 6.0, 15.0, 17.5, 28.0) < 0.0);
+        // Outside rounded bottom-left corner (44, 39) is positive (glow zone)
+        assert!(notch_silhouette_sd(44.0, 39.0, w, body_h, 6.0, 15.0, 17.5, 28.0) > 0.0);
     }
 
     #[test]
     fn notch_glow_stronger_than_border_and_paused_dimmer() {
-        // Peak 0.62 > border peak 0.49
-        assert!(active_glow_alpha(0.0) > 0.49);
+        // Peak 0.62 > border peak 0.49, and stronger at every spread distance
+        for d in [0.0, 1.0, 2.0, 4.0, 6.0, 10.0, 16.0, 20.0, 24.0] {
+            assert!(
+                active_glow_alpha(d) > crate::border::active_glow_alpha(d),
+                "notch glow must exceed border glow at d={d}"
+            );
+        }
         assert_eq!(active_glow_alpha(26.0), 0.0);
         assert!((paused_glow_alpha(0.0) - active_glow_alpha(0.0) * 0.35).abs() < 1e-4);
         assert_eq!(paused_glow_alpha(13.0), 0.0);
@@ -2103,25 +2232,25 @@ mod tests {
 
     #[test]
     fn notch_position_ratio_roundtrip_and_clamp() {
-        // scale 1.0: inset = 28 + 17 - 6 = 39 -> min=-39, max=1920-390+39=1569
-        assert_eq!(notch_pos_x(1920, 390, 1.0, 0.0), -39);
-        assert_eq!(notch_pos_x(1920, 390, 1.0, 0.5), 765);
-        assert_eq!(notch_pos_x(1920, 390, 1.0, 1.0), 1569);
-        assert_eq!(notch_pos_x(1920, 390, 1.0, -2.0), -39);
-        assert_eq!(notch_pos_x(1920, 390, 1.0, 3.0), 1569);
-        let r = notch_ratio_from_x(1920, 390, 1.0, 765);
+        // scale 1.0: inset = 28 + 15 - 6 = 37 -> min=-37, max=1920-394+37=1563
+        assert_eq!(notch_pos_x(1920, 394, 1.0, 0.0), -37);
+        assert_eq!(notch_pos_x(1920, 394, 1.0, 0.5), 763);
+        assert_eq!(notch_pos_x(1920, 394, 1.0, 1.0), 1563);
+        assert_eq!(notch_pos_x(1920, 394, 1.0, -2.0), -37);
+        assert_eq!(notch_pos_x(1920, 394, 1.0, 3.0), 1563);
+        let r = notch_ratio_from_x(1920, 394, 1.0, 763);
         assert!((r - 0.5).abs() < 1e-3);
     }
 
     #[test]
     fn notch_hit_body_excludes_glow_and_shoulders() {
-        // scale 1.0: body x in [45, 345], y in [6, 42]
-        assert!(!hit_inside_notch_body(10.0, 24.0, 390.0, 42.0, 1.0));
-        assert!(!hit_inside_notch_body(38.0, 24.0, 390.0, 42.0, 1.0));
-        assert!(!hit_inside_notch_body(350.0, 24.0, 390.0, 42.0, 1.0));
-        assert!(!hit_inside_notch_body(195.0, 50.0, 390.0, 42.0, 1.0));
-        assert!(!hit_inside_notch_body(195.0, 2.0, 390.0, 42.0, 1.0));
-        assert!(hit_inside_notch_body(195.0, 24.0, 390.0, 42.0, 1.0));
+        // scale 1.0: body x in [43, 351], y in [6, 40]
+        assert!(!hit_inside_notch_body(10.0, 24.0, 394.0, 40.0, 1.0));
+        assert!(!hit_inside_notch_body(38.0, 24.0, 394.0, 40.0, 1.0));
+        assert!(!hit_inside_notch_body(356.0, 24.0, 394.0, 40.0, 1.0));
+        assert!(!hit_inside_notch_body(197.0, 50.0, 394.0, 40.0, 1.0));
+        assert!(!hit_inside_notch_body(197.0, 2.0, 394.0, 40.0, 1.0));
+        assert!(hit_inside_notch_body(197.0, 24.0, 394.0, 40.0, 1.0));
     }
 
     #[test]
@@ -2129,5 +2258,34 @@ mod tests {
         assert_eq!(morph_ease(0.0), 0.0);
         assert_eq!(morph_ease(1.0), 1.0);
         assert!(morph_ease(0.5) > 0.75);
+    }
+
+    #[test]
+    fn border_handoff_seam_is_continuous() {
+        // At x=0 (left edge of pill window, matching border.rs cutout edge),
+        // pill.rs must produce the exact same bezel/glow alpha as border.rs.
+        let s = 1.25_f32;
+        let w = (WIN_BASE_W * s).round();
+        let body_h = NOTCH_H * s;
+        let bezel_h = BEZEL_W * s;
+        let shoulder_r = SHOULDER_R * s;
+        let bot_r = BOT_R * s;
+        let glow_pad = GLOW_PAD * s;
+        for y in [3.0, 7.0, 8.0, 10.0, 14.0, 20.0, 28.0, 34.0] {
+            let sd_p = notch_silhouette_sd(0.5, y + 0.5, w, body_h, bezel_h, shoulder_r, bot_r, glow_pad);
+            let sd_b = y + 0.5 - bezel_h;
+            assert!((sd_p - sd_b).abs() < 1e-3, "y={y}: sd_p={sd_p} vs sd_b={sd_b}");
+            if sd_p > 0.0 {
+                let d_logical = sd_p / s;
+                let n_blend = smoothstep(0.5 / glow_pad);
+                let pill_a = crate::border::active_glow_alpha(d_logical) * (1.0 - n_blend)
+                    + active_glow_alpha(d_logical) * n_blend;
+                let border_a = crate::border::active_glow_alpha(d_logical);
+                assert!(
+                    (pill_a - border_a).abs() < 0.005,
+                    "seam jump at y={y}: pill_a={pill_a} border_a={border_a}"
+                );
+            }
+        }
     }
 }

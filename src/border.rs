@@ -21,20 +21,27 @@ const WDA_EXCLUDEFROMCAPTURE: u32 = 0x0000_0011;
 const TIMER_TICK: usize = 1;
 const TIMER_INTERVAL_MS: u32 = 33; // ~30 fps during animations / active breathing
 
-// Exact reference design tokens (logical CSS pixels, scaled by monitor DPI)
-const BEZEL_W: f32 = 6.0;
-const FILLET_R: f32 = 14.0;
+// Exact reference design tokens extracted from live Muse overlay (logical CSS px, scaled by DPI)
+pub const BEZEL_W: f32 = 6.0;
+pub const FILLET_R: f32 = 12.0; // measured 11.88 CSS px (rms 0.23px)
 const BEZEL_RGB: (f32, f32, f32) = (11.0 / 255.0, 11.0 / 255.0, 12.0 / 255.0); // #0b0b0c
 
 const ACTIVE_GLOW_RGB: (f32, f32, f32) = (228.0 / 255.0, 219.0 / 255.0, 210.0 / 255.0); // #E4DBD2
 const ACTIVE_FALLOFF_PX: f32 = 26.0;
-const ACTIVE_GLOW_STOPS: [(f32, f32); 7] = [
+// Tight two-stage profile matching live Muse overlay (c1=0.327 s1=1.5 + c2=0.156 s2=10.5, rms 0.0053)
+const ACTIVE_GLOW_STOPS: [(f32, f32); 13] = [
     (0.0, 0.49),
-    (2.0, 0.38),
-    (4.0, 0.29),
-    (6.0, 0.22),
-    (10.0, 0.14),
-    (16.0, 0.08),
+    (1.0, 0.40),
+    (2.0, 0.28),
+    (3.0, 0.21),
+    (4.0, 0.16),
+    (6.0, 0.14),
+    (8.0, 0.11),
+    (10.0, 0.095),
+    (12.0, 0.077),
+    (16.0, 0.048),
+    (20.0, 0.023),
+    (24.0, 0.013),
     (26.0, 0.00),
 ];
 
@@ -110,7 +117,7 @@ fn morph_ease(t: f32) -> f32 {
     cubic_bezier_ease(t, 0.22, 1.0, 0.36, 1.0)
 }
 
-fn active_glow_alpha(d_logical: f32) -> f32 {
+pub fn active_glow_alpha(d_logical: f32) -> f32 {
     if d_logical <= 0.0 {
         return ACTIVE_GLOW_STOPS[0].1;
     }
@@ -128,7 +135,7 @@ fn active_glow_alpha(d_logical: f32) -> f32 {
     0.0
 }
 
-fn paused_glow_alpha(d_logical: f32) -> f32 {
+pub fn paused_glow_alpha(d_logical: f32) -> f32 {
     active_glow_alpha(d_logical / PAUSED_SPREAD_RATIO) * PAUSED_INTENSITY_SCALE
 }
 
@@ -243,12 +250,41 @@ fn render_and_push(hwnd: HWND, ctx: &mut BorderCtx) {
     let left_w = band.min(w);
     let right_x0 = w.saturating_sub(band).max(left_w);
 
-    // Top band
+    // Top band: clear out the live pill window span (clamped away from screen corner fillets)
+    // so the border never draws bezel or glow behind the pill and never double-blends.
+    let cutout = if ctx.state.pill_cutout_active.load(Ordering::Acquire) {
+        let safe = ((BEZEL_W + FILLET_R) * ctx.scale).ceil() as i32;
+        let cl = ctx.state.pill_cutout_left.load(Ordering::Acquire).max(safe);
+        let cr = ctx
+            .state
+            .pill_cutout_right
+            .load(Ordering::Acquire)
+            .min(ctx.w - safe);
+        if cr > cl {
+            Some((cl as usize, cr as usize))
+        } else {
+            None
+        }
+    } else {
+        None
+    };
     for y in 0..top_h {
         let py = y as f32 + 0.5;
         let row = y * w;
-        for x in 0..w {
-            buf[row + x] = compose_pixel(x as f32 + 0.5, py, &p);
+        if let Some((cl, cr)) = cutout {
+            for x in 0..cl.min(w) {
+                buf[row + x] = compose_pixel(x as f32 + 0.5, py, &p);
+            }
+            for x in cl.min(w)..cr.min(w) {
+                buf[row + x] = 0;
+            }
+            for x in cr.min(w)..w {
+                buf[row + x] = compose_pixel(x as f32 + 0.5, py, &p);
+            }
+        } else {
+            for x in 0..w {
+                buf[row + x] = compose_pixel(x as f32 + 0.5, py, &p);
+            }
         }
     }
     // Bottom band
@@ -387,7 +423,7 @@ fn sync_border(hwnd: HWND) {
                     ctx.last_tick = Instant::now();
                     if !ctx.visible {
                         ctx.pause_mix = target_mix;
-                        ctx.breath_t = 0.0;
+                        ctx.breath_t = ctx.state.start_instant.elapsed().as_secs_f32() % BREATH_PERIOD_SECS;
                         ctx.show_t = 0.0;
                         ctx.visible = true;
                         render_and_push(hwnd, ctx);
@@ -404,18 +440,8 @@ fn sync_border(hwnd: HWND) {
                             );
                         }
                     } else {
+                        ctx.breath_t = ctx.state.start_instant.elapsed().as_secs_f32() % BREATH_PERIOD_SECS;
                         render_and_push(hwnd, ctx);
-                        unsafe {
-                            SetWindowPos(
-                                hwnd,
-                                HWND_TOPMOST,
-                                0,
-                                0,
-                                0,
-                                0,
-                                SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE,
-                            );
-                        }
                     }
                     let want = needs_timer(ctx);
                     set_timer_state(hwnd, ctx, want);
@@ -487,9 +513,9 @@ unsafe extern "system" fn border_wndproc(
                                 ctx.pause_mix = target_mix;
                             }
 
-                            // Subtle slow breathing only while Active
+                            // Subtle slow breathing only while Active (phase-locked with pill.rs)
                             if ctx.show_target > 0.5 && ctx.pause_mix < 0.999 {
-                                ctx.breath_t = (ctx.breath_t + dt) % BREATH_PERIOD_SECS;
+                                ctx.breath_t = ctx.state.start_instant.elapsed().as_secs_f32() % BREATH_PERIOD_SECS;
                                 dirty = true;
                             }
 
@@ -523,6 +549,18 @@ unsafe extern "system" fn border_wndproc(
                                     0,
                                     SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE,
                                 );
+                                let ph = *ctx.state.pill_hwnd.lock().unwrap();
+                                if ph != 0 {
+                                    SetWindowPos(
+                                        ph as HWND,
+                                        HWND_TOPMOST,
+                                        0,
+                                        0,
+                                        0,
+                                        0,
+                                        SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE,
+                                    );
+                                }
                             }
                         } else {
                             set_timer_state(hwnd, ctx, false);
@@ -668,23 +706,23 @@ mod tests {
     }
 
     #[test]
-    fn inner_rrect_geometry_6px_bezel_14px_fillet() {
+    fn inner_rrect_geometry_6px_bezel_12px_fillet() {
         let w = 400.0;
         let h = 300.0;
         // Straight edge midpoint (x=6, y=150) lies on sd=0
-        assert!(approx(inner_rrect_sd(6.0, 150.0, w, h, 6.0, 14.0), 0.0, 1e-4));
-        assert!(approx(inner_rrect_sd(200.0, 6.0, w, h, 6.0, 14.0), 0.0, 1e-4));
+        assert!(approx(inner_rrect_sd(6.0, 150.0, w, h, 6.0, 12.0), 0.0, 1e-4));
+        assert!(approx(inner_rrect_sd(200.0, 6.0, w, h, 6.0, 12.0), 0.0, 1e-4));
         // Outer bezel pixel is positive (inside bezel)
-        assert!(inner_rrect_sd(3.0, 150.0, w, h, 6.0, 14.0) > 0.0);
-        // Corner fillet arc: center is (20, 20), radius 14 -> diagonal point is (20 - 14/sqrt(2), 20 - 14/sqrt(2))
-        let off = 14.0 * std::f32::consts::FRAC_1_SQRT_2;
+        assert!(inner_rrect_sd(3.0, 150.0, w, h, 6.0, 12.0) > 0.0);
+        // Corner fillet arc: center is (18, 18), radius 12 -> diagonal point is (18 - 12/sqrt(2), 18 - 12/sqrt(2))
+        let off = 12.0 * std::f32::consts::FRAC_1_SQRT_2;
         assert!(approx(
-            inner_rrect_sd(20.0 - off, 20.0 - off, w, h, 6.0, 14.0),
+            inner_rrect_sd(18.0 - off, 18.0 - off, w, h, 6.0, 12.0),
             0.0,
             1e-3
         ));
         // Corner outside the arc (at 7,7) must be inside the #0b0b0c fillet
-        assert!(inner_rrect_sd(7.0, 7.0, w, h, 6.0, 14.0) > 0.0);
+        assert!(inner_rrect_sd(7.0, 7.0, w, h, 6.0, 12.0) > 0.0);
     }
 
     #[test]
@@ -694,7 +732,7 @@ mod tests {
             h: 300.0,
             scale: 1.0,
             frame_w: 6.0,
-            fillet_r: 14.0,
+            fillet_r: 12.0,
             show_eased: 1.0,
             pause_eased: 0.0,
             breath_mul: 1.0,
