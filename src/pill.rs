@@ -32,13 +32,13 @@ const BREATH_TICK_MS: u32 = 33; // ~30fps for subtle Active breathing
 
 // Exact reference notch dimensions (logical CSS px, scaled by monitor DPI)
 const BEZEL_W: f32 = 6.0;
-const NOTCH_W: f32 = 300.0;
-const NOTCH_H: f32 = 42.0;
+const NOTCH_W: f32 = 308.0;
+const NOTCH_H: f32 = 40.0;
 const SHOULDER_R: f32 = 17.0; // measured ~17.4px CSS concave shoulder radius
 const BOT_R: f32 = 18.0; // measured ~18.3px CSS bottom convex corner radius
 const GLOW_FALLOFF_PX: f32 = 26.0; // ~26px CSS continuous glow spread
 const GLOW_PAD: f32 = 28.0; // transparent margin around silhouette for full glow
-const WIN_BASE_W: f32 = NOTCH_W + (SHOULDER_R + GLOW_PAD) * 2.0; // 390px logical
+const WIN_BASE_W: f32 = NOTCH_W + (SHOULDER_R + GLOW_PAD) * 2.0; // 398px logical
 const PANEL_EXTRA_H: f32 = 54.0;
 
 // Exact reference notch glow profile (stronger than border: peak ~#928a8c vs border ~#7c7677)
@@ -869,7 +869,7 @@ fn render_notch(ctx: &mut PillCtx) -> Option<Pixmap> {
     let bar_h = NOTCH_H * s;
     let body_h = ctx.body_h;
     let panel_h = (body_h - bar_h).max(0.0);
-    let cy = 24.0 * s; // vertically centered on visible face [6px, 42px]
+    let cy = 23.0 * s; // vertically centered on visible face [6px, 40px]
     let mix = smoothstep(ctx.pause_mix); // 0 = Active, 1 = Paused
 
     // Status dot: #E4DBD2 when Active, #8a8d91 when Paused
