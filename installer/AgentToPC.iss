@@ -3,7 +3,7 @@
 ; and approved files (%USERPROFILE%\AgentToPCFiles or legacy MuseConnectFiles) on uninstall.
 
 #define MyAppName "AgentToPC"
-#define MyAppVersion "2.0.1"
+#define MyAppVersion "2.0.2"
 #define MyAppPublisher "AgentToPC"
 #define MyAppURL "https://github.com/sushilbyte7/agenttopc"
 #define MyAppExeName "AgentToPC.exe"
